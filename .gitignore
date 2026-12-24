@@ -1,0 +1,10 @@
+out/
+release/
+*.zip
+*.user
+*.suo
+.vs/
+bin/
+obj/
+*.log
+backups/
