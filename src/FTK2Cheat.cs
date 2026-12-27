@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -12,7 +12,7 @@ using UnityEngine.InputSystem;
 
 namespace FTK2Cheat
 {
-    [BepInPlugin(GUID, "吾王2·小汐修改器", "0.8.0")]
+    [BepInPlugin(GUID, "吾王2·小汐修改器", "0.10.0")]
     public class FTK2CheatPlugin : BaseUnityPlugin
     {
         public const string GUID = "com.xiaoxi.ftk2cheat";
@@ -35,18 +35,11 @@ namespace FTK2Cheat
         private static bool _godMode;
         private static bool _oneHit;
         private static bool _unlimitedLoadout;
-        private static Rect _panelRect = new Rect(1160f, 24f, 720f, 760f);
-        private static Texture2D _windowBg;
+        private static Rect _panelRect;
         private static int _tab = 0;
-        private static Vector2 _scroll;
-        private static readonly string[] TabNames = new string[] { "角色", "物品", "属性", "存档", "档案" };
-        private static string _status = "就绪。先在游戏里进入一局冒险。";
-        private static bool _stylesReady;
+        private static readonly string[] TabNames = new string[] { "角色", "物品", "能力", "属性", "存档", "档案" };
+        private static string _status = "就绪。修改前请核对已选角色。";
         private static Font _font;
-        private static GUIStyle _windowStyle, _titleStyle, _labelStyle, _smallStyle, _buttonStyle, _textFieldStyle, _toggleStyle;
-        private static GUIStyle _subButtonStyle, _subOnStyle, _subLabelStyle;
-        private static Texture2D _subOnBg;
-
         private static List<bool> _selected = new List<bool>();
         private static string _itemName = "HERB_GODSBEARD_01";
         private static string _itemSearch = "";
@@ -235,6 +228,12 @@ namespace FTK2Cheat
 
             _harmony = new Harmony(GUID);
             PatchGameLoopHooks();
+            try
+            {
+                Game.PatchSkills(_harmony);
+                Logger.LogInfo("Patched character skill queries");
+            }
+            catch (Exception e) { Logger.LogWarning("Skill patch skipped: " + Unwrap(e).Message); }
             TryPatch();
             Logger.LogInfo("FTK2Cheat loaded. " + (Game.Ready ? "Game API ready." : "Game API not ready yet: " + Game.LastError));
         }
@@ -407,6 +406,11 @@ namespace FTK2Cheat
             TargetInvocationException tie = e as TargetInvocationException;
             if (tie != null && tie.InnerException != null) return tie.InnerException;
             return e;
+        }
+
+        internal static void Warn(string message)
+        {
+            if (_log != null) _log.LogWarning(message);
         }
 
         private static void Notify(string s)
@@ -823,13 +827,18 @@ namespace FTK2Cheat
             {
                 string name = (_itemName ?? "").Trim();
                 if (name.Length == 0) { Notify("物品配置名是空的。"); return; }
+                if (name == "LANTERN_GRAVEDIGGER" && !Game.HasItemConfig(name))
+                {
+                    Notify("无编号灯笼没有独立配置，请在常用表中选择灵魂灯笼 _00 至 _03。");
+                    return;
+                }
                 int qty = ParseQty(_itemQty, 1);
                 if (!EnsureAutoBackup()) return;
                 int n = Game.GiveItem(targets, name, qty);
                 string label = Game.ItemLabel(name);
-                if (n == 0) { Notify("发放失败：物品配置名可能无效，或目标背包无法接收。"); return; }
+                if (n == 0) { Notify("未检测到目标物品增加，请核对背包和物品配置。"); return; }
                 Game.RefreshUI();
-                Notify("已给 " + n + " 名选中角色各发放 " + label + " x" + qty + "。");
+                Notify(n + "/" + targets.Count + " 名角色的 " + label + " 数量已增加（每人请求 " + qty + " 件）。");
             }
             catch (Exception e) { Fail("发物品", e); }
         }
@@ -890,9 +899,9 @@ namespace FTK2Cheat
                 if (amount < 0) amount = -amount;
                 if (amount == 0) { Notify("装备点增量不能为 0。"); return; }
                 int delta = sign < 0 ? -amount : amount;
-                if (!EnsureAutoBackup()) return;
                 string msg;
-                int changed = Game.AddLoadoutPoints(targets, delta, out msg);
+                int changed = Game.AddLoadoutPoints(targets, delta, EnsureAutoBackup, out msg);
+                if (changed < 0) return; // 备份失败，保留具体错误提示
                 if (changed > 0) Game.RefreshUI();
                 Notify(msg);
             }
@@ -903,7 +912,15 @@ namespace FTK2Cheat
         {
             _unlimitedLoadout = !_unlimitedLoadout;
             Game.RefreshUI();
-            Notify(_unlimitedLoadout ? "无限装备点: 开（配给界面可用点数按至少 999 计算）" : "无限装备点: 关");
+            if (_unlimitedLoadout) { Notify("无限装备点已开启，配给界面至少可用 999 点。"); return; }
+            List<string> deficits = new List<string>();
+            foreach (object e in Game.GetParty())
+            {
+                int points = Game.GetLoadoutPoints(e);
+                if (points < 0 && points != -99999) deficits.Add(Game.CharacterShortName(e) + " 缺 " + (-points) + " 点");
+            }
+            if (deficits.Count == 0) Notify("无限装备点已关闭。");
+            else Notify("无限装备点已关闭，" + string.Join("、", deficits.ToArray()) + "。可能无法开始冒险，请退回物品、补足装备点或重新开启。");
         }
 
         private static void UnlockAllSkins()
@@ -995,477 +1012,694 @@ namespace FTK2Cheat
             if (_profileSaveRetriesLeft <= 0) _profileSavePending = false;
         }
 
-        private static void EnsureStyles()
+        private static readonly Dictionary<long,GUIStyle> _tiles=new Dictionary<long,GUIStyle>();
+        private static readonly Dictionary<int,GUIStyle> _typeStyles=new Dictionary<int,GUIStyle>();
+        private static readonly Dictionary<int,Texture2D> _icons=new Dictionary<int,Texture2D>();
+        private static GUIStyle _input;
+        private static int _lastWidth, _lastHeight;
+        private static float _zoom=1f;
+        private static Color Dye(int rgb)
         {
-            if (_stylesReady) return;
-            _stylesReady = true;
+            return new Color((rgb>>16)/255f,((rgb>>8)&255)/255f,(rgb&255)/255f,1f);
+        }
+        private static bool Paint { get { return Event.current.type==EventType.Repaint; } }
+        private static GUIStyle Face(int size,bool bold,int align=0,bool wrap=false)
+        {
+            int index=size*16+align+(bold?4:0)+(wrap?8:0);
+            GUIStyle g;
+            if (_typeStyles.TryGetValue(index,out g)) return g;
+            g=new GUIStyle();
+            g.font=_font;
+            g.fontSize=size;
+            g.fontStyle=bold ? FontStyle.Bold : FontStyle.Normal;
+            g.alignment=align==1 ? TextAnchor.MiddleCenter : align==2 ? TextAnchor.MiddleRight : TextAnchor.MiddleLeft;
+            g.wordWrap=wrap;
+            g.clipping=TextClipping.Clip;
+            _typeStyles[index]=g;
+            return g;
+        }
+        private static int WidthOf(string value,int size)
+        {
+            if (string.IsNullOrEmpty(value)) return 0;
+            return (int)Math.Ceiling(Face(size,false).CalcSize(new GUIContent(value)).x);
+        }
+        private static void Txt(int x,int y,int w,int h,string s,int size,int color,int align=0,bool bold=false,bool wrap=false)
+        {
+            if(!Paint || string.IsNullOrEmpty(s)) return;
+            GUIContent c=new GUIContent(s);
+            GUIStyle g=Face(size,bold,align,wrap);
+            while(size>11 && (wrap ? g.CalcHeight(c,w)>h : g.CalcSize(c).x>w)) g=Face(--size,bold,align,wrap);
+            g.normal.textColor=Dye(color);
+            g.Draw(new Rect(x,y,w,h),c,false,false,false,false);
+        }
+        private static void Tile(int x,int y,int w,int h,int color,int edge=0)
+        {
+            if(!Paint || w<1 || h<1) return;
+            if(w<14 || h<14)
+            {
+                Color old=GUI.color;
+                GUI.color=Dye(color);
+                GUI.DrawTexture(new Rect(x,y,w,h),Texture2D.whiteTexture);
+                GUI.color=old;
+                return;
+            }
+            long key=((long)color<<24)+(long)edge;
+            GUIStyle g;
+            if(!_tiles.TryGetValue(key,out g))
+            {
+                Texture2D tex=new Texture2D(16,16,TextureFormat.RGBA32,false);
+                tex.hideFlags=HideFlags.HideAndDontSave;
+                tex.wrapMode=TextureWrapMode.Clamp;
+                for(int j=0;j<16;j++) for(int i=0;i<16;i++)
+                {
+                    float dx=Math.Max(0,Math.Abs(i-7.5f)-2),dy=Math.Max(0,Math.Abs(j-7.5f)-2);
+                    float d=6f-(float)Math.Sqrt(dx*dx+dy*dy);
+                    Color tone=Dye(color);
+                    if(edge!=0) tone=Color.Lerp(Dye(edge),tone,Mathf.Clamp01(d-0.5f));
+                    tone.a=Mathf.Clamp01(d+0.5f);
+                    tex.SetPixel(i,j,tone);
+                }
+                tex.Apply(false,true);
+                g=new GUIStyle(); g.normal.background=tex; g.border=new RectOffset(7,7,7,7);
+                _tiles[key]=g;
+            }
+            g.Draw(new Rect(x,y,w,h),GUIContent.none,false,false,false,false);
+        }
+        private static void Glyph(int x,int y,int size,int index,int color)
+        {
+            if(!Paint) return;
+            Texture2D icon;
+            if(!_icons.TryGetValue(index,out icon))
+            {
+                icon=new Texture2D(48,48,TextureFormat.RGBA32,true);
+                icon.hideFlags=HideFlags.HideAndDontSave;
+                icon.wrapMode=TextureWrapMode.Clamp;
+                float[] alpha=new float[48*48];
+                foreach(string line in Symbols[index].Split('|'))
+                {
+                    string[] p=line.Split(' ');
+                    for(int n=2;n<p.Length;n+=2)
+                    {
+                        float ax=int.Parse(p[n-2])*2,ay=int.Parse(p[n-1])*2;
+                        float dx=int.Parse(p[n])*2-ax,dy=int.Parse(p[n+1])*2-ay;
+                        for(int j=0;j<48;j++) for(int i=0;i<48;i++)
+                        {
+                            float u=i+0.5f-ax,v=j+0.5f-ay,t=Mathf.Clamp01((u*dx+v*dy)/(dx*dx+dy*dy));
+                            u-=t*dx; v-=t*dy;
+                            int at=j*48+i;
+                            alpha[at]=Math.Max(alpha[at],Mathf.Clamp01(2.45f-(float)Math.Sqrt(u*u+v*v)));
+                        }
+                    }
+                }
+                for(int j=0;j<48;j++) for(int i=0;i<48;i++) icon.SetPixel(i,47-j,new Color(1,1,1,alpha[j*48+i]));
+                icon.Apply(true,true); _icons[index]=icon;
+            }
+            Color old=GUI.color;
+            GUI.color=Dye(color);
+            GUI.DrawTexture(new Rect(x,y,size,size),icon);
+            GUI.color=old;
+        }
+        private static bool Hover(int x,int y,int w,int h)
+        {
+            return new Rect(x,y,w,h).Contains(Event.current.mousePosition);
+        }
+        private static bool Hit(int x,int y,int w,int h,bool enabled)
+        {
+            Rect r=new Rect(x,y,w,h);
+            if (Event.current.type==EventType.MouseDown && Event.current.button==0 && r.Contains(Event.current.mousePosition))
+                GUIUtility.keyboardControl=0;
+            bool active=GUI.enabled;
+            GUI.enabled=active && enabled;
+            bool result=GUI.Button(r,GUIContent.none,GUIStyle.none);
+            GUI.enabled=active;
+            return result && enabled;
+        }
+        private static bool Focused(string id) { return GUI.GetNameOfFocusedControl()=="XiaoXi."+id; }
+        private static string Field(int x,int y,int w,int h,string value,string id)
+        {
+            GUI.SetNextControlName("XiaoXi."+id);
+            return GUI.TextField(new Rect(x,y,w,h),value ?? "",id.StartsWith("query",StringComparison.Ordinal)?80:10,_input);
+        }
+        private static void DragTitle() { GUI.DragWindow(new Rect(0,0,577,58)); }
+        private static string[] KeyNames()
+        {
+            return new string[]{_keyPanel.Value.ToString(),_keyGold.Value.ToString(),_keyHeal.Value.ToString(),
+                _keyStat.Value.ToString(),_keyLevel.Value.ToString(),_keyItem.Value.ToString(),_keyPack.Value.ToString(),
+                _keyGod.Value.ToString(),_keyOneHit.Value.ToString()};
+        }
+        private static string Role(object e) { return Game.RoleTitle(e); }
+        private static void DrawPanel()
+        {
+            if(!_showPanel) return;
+            if(_input==null)
+            {
+                try { _font=Font.CreateDynamicFontFromOSFont(new string[]{"Microsoft YaHei UI","Microsoft YaHei","SimHei","Arial"},15); }
+                catch(Exception) { _font=null; }
+                _input=new GUIStyle(Face(14,false));
+                _input.padding=new RectOffset(5,5,0,0);
+                _input.normal.textColor=_input.focused.textColor=_input.hover.textColor=_input.active.textColor=Dye(Text);
+            }
+            int sw=Screen.width, sh=Screen.height;
+            if(sw<1 || sh<1) return;
+            if(sw!=_lastWidth || sh!=_lastHeight)
+            {
+                _lastWidth=sw; _lastHeight=sh;
+                _zoom=Math.Max(.1f,Math.Min(1.35f,Math.Min((sw-20f)/W,Math.Min((sh-20f)/H,Math.Max(1f,sh/1230f)))));
+                _panelRect=new Rect(sw/_zoom-W-12f,Math.Max(8f,Math.Min(28f,(sh/_zoom-H)/2)),W,H);
+            }
+            _panelRect.x=Mathf.Clamp(_panelRect.x,0f,Mathf.Max(0,sw/_zoom-W));
+            _panelRect.y=Mathf.Clamp(_panelRect.y,0f,Mathf.Max(0,sh/_zoom-H));
+            Matrix4x4 before=GUI.matrix;
+            Color color=GUI.color, background=GUI.backgroundColor, content=GUI.contentColor;
             try
             {
-                _font = Font.CreateDynamicFontFromOSFont(new string[] { "Microsoft YaHei", "SimHei", "Microsoft JhengHei", "Arial" }, 14);
+                GUI.matrix=Matrix4x4.Scale(new Vector3(_zoom,_zoom,1f));
+                GUI.color=GUI.backgroundColor=GUI.contentColor=Color.white;
+                _panelRect=GUI.Window(0x46544B32,_panelRect,DrawWindow,GUIContent.none,GUIStyle.none);
             }
-            catch (Exception)
+            finally
             {
-                _font = null;
-            }
-            _windowStyle = new GUIStyle(GUI.skin.window);
-            if (_windowBg == null)
-            {
-                _windowBg = new Texture2D(1, 1);
-                _windowBg.SetPixel(0, 0, new Color(0.06f, 0.075f, 0.10f, 0.96f));
-                _windowBg.Apply();
-            }
-            _windowStyle.normal.background = _windowBg;
-            _windowStyle.onNormal.background = _windowBg;
-            _titleStyle = new GUIStyle(GUI.skin.label);
-            _labelStyle = new GUIStyle(GUI.skin.label);
-            _smallStyle = new GUIStyle(GUI.skin.label);
-            _buttonStyle = new GUIStyle(GUI.skin.button);
-            _textFieldStyle = new GUIStyle(GUI.skin.textField);
-            _toggleStyle = new GUIStyle(GUI.skin.toggle);
-            _subButtonStyle = new GUIStyle(GUI.skin.button);
-            _subOnStyle = new GUIStyle(GUI.skin.button);
-            _subLabelStyle = new GUIStyle(GUI.skin.label);
-            if (_subOnBg == null)
-            {
-                _subOnBg = new Texture2D(1, 1);
-                _subOnBg.SetPixel(0, 0, new Color(0.42f, 0.33f, 0.13f, 0.96f));
-                _subOnBg.Apply();
-            }
-            _subOnStyle.normal.background = _subOnBg;
-            _subOnStyle.hover.background = _subOnBg;
-            _subOnStyle.active.background = _subOnBg;
-            _subOnStyle.focused.background = _subOnBg;
-            _subOnStyle.onNormal.background = _subOnBg;
-            _titleStyle.fontSize = 18;
-            _titleStyle.fontStyle = FontStyle.Bold;
-            _titleStyle.wordWrap = false;
-            _labelStyle.fontSize = 14;
-            _labelStyle.wordWrap = true;
-            _smallStyle.fontSize = 12;
-            _smallStyle.wordWrap = true;
-            _buttonStyle.fontSize = 14;
-            _buttonStyle.wordWrap = false;
-            _textFieldStyle.fontSize = 14;
-            _toggleStyle.fontSize = 13;
-            _toggleStyle.wordWrap = false;
-            _subButtonStyle.fontSize = 12;
-            _subButtonStyle.wordWrap = false;
-            _subLabelStyle.fontSize = 13;
-            _subLabelStyle.alignment = TextAnchor.MiddleLeft;
-            _subLabelStyle.wordWrap = false;
-            _subLabelStyle.clipping = TextClipping.Clip;
-            _subLabelStyle.normal.textColor = Color.white;
-            if (_font != null)
-            {
-                _windowStyle.font = _font;
-                _titleStyle.font = _font;
-                _labelStyle.font = _font;
-                _smallStyle.font = _font;
-                _buttonStyle.font = _font;
-                _textFieldStyle.font = _font;
-                _toggleStyle.font = _font;
-                _subButtonStyle.font = _font;
-                _subOnStyle.font = _font;
-                _subLabelStyle.font = _font;
+                GUI.matrix=before;
+                GUI.color=color; GUI.backgroundColor=background; GUI.contentColor=content;
             }
         }
 
-        private static void DrawPanel()
+
+        private static bool SubButton(int x,int y,int width,int height,string name,bool selected,int index)
         {
-            if (!_showPanel) return;
-            EnsureStyles();
-            _panelRect = GUILayout.Window(0x46544B32, _panelRect, DrawWindow, GUIContent.none, _windowStyle);
+            Texture2D icon=GetSubGroupIcon(_itemCategory,index);
+            if(icon==null) return Btn(x,y,width,height,name,selected?Marked:Plain);
+            bool clicked=Btn(x,y,width,height,"",selected?Marked:Plain);
+            if(Paint) GUI.DrawTexture(new Rect(x+8,y+4,20,20),icon,ScaleMode.ScaleToFit,true);
+            Txt(x+31,y,width-35,height,name,13,selected?Gold:Text,1);
+            return clicked;
+        }
+        private static int _abilityTab, _abilityPage;
+        private static string _abilityQuery = "", _abilityKey = "", _abilityClass = "";
+        private static readonly string[] AbilityTabs = { "技能", "特质", "职业天赋" };
+
+        private static void ApplyAbility(string key, int mode)
+        {
+            List<object> targets = TargetsOrWarn();
+            if (targets == null) return;
+            try
+            {
+                string message;
+                int changed = Game.ChangeAbility(targets, key, mode, EnsureAutoBackup, out message);
+                if (changed < 0) return;
+                if (changed != 0) Game.RefreshUI();
+                Notify(message);
+            }
+            catch (Exception ex) { Fail("修改能力", ex); }
+        }
+
+        private const int W = 744, H = 736;
+        private const int Ink=0x101A23, Surface=0x16232E, Rim=0x2B404D, Text=0xE9F0F0, Muted=0xA3B7C1,
+            Gold=0xF2CB83, Sea=0x70DDC7, Rose=0xFFA49A, Base=0x1D2F3D, Well=0x0C151E;
+        private const int Plain=0, Pick=1, Go=2, Risk=3, Quiet=4, Marked=5, Tab=6, SelectedTab=7;
+        private static int _backupPage, _partyPage;
+        private static bool _keyGuide;
+        private static string _hint = "";
+        private static int _targets;
+        private static string[] _shownKeys;
+        private static readonly string[] Symbols = {
+            "12 2 21 6 20 15 17 19 12 22 7 19 4 15 3 6 12 2|8 11 12 7 16 11 12 15 8 11",
+            "3 8 12 3 21 8 21 18 12 22 3 18 3 8 12 12 21 8|12 12 12 22|8 6 17 10 17 14",
+            "12 1 15 9 23 12 15 15 12 23 9 15 1 12 9 9 12 1|4 2 4 6|2 4 6 4|20 18 20 22|18 20 22 20",
+            "4 7 20 7|4 17 20 17|9 4 9 10|15 14 15 20",
+            "4 3 20 3 20 21 4 21 4 3|8 3 8 11 11 9 14 11 14 3|9 16 15 16",
+            "12 3 16 5 18 9 16 13 12 15 8 13 6 9 8 5 12 3|9 14 6 22 12 19 18 22 15 14",
+            "2 6 7 11 12 3 17 11 22 6 19 17 5 17 2 6|6 20 18 20|12 11 12 13",
+            "4 12 10 18 20 6", "10 3 15 5 17 10 15 15 10 17 5 15 3 10 5 5 10 3|15 15 21 21",
+            "6 6 18 18|6 18 18 6", "15 5 8 12 15 19", "9 5 16 12 9 19",
+            "12 1 22 12 12 23 2 12 12 1|12 7 16 12 12 17 8 12 12 7",
+            "2 4 22 4 22 20 2 20 2 4|6 9 7 9|11 9 12 9|16 9 17 9|8 15 16 15",
+            "12 2 21 12 12 22 3 12 12 2"
+        };
+        private static void Tip(string text) { if (!string.IsNullOrEmpty(text)) _hint = text; }
+        private static bool Btn(int x,int y,int w,int h,string label,int kind=Plain,bool enabled=true,int icon=-1,string hint=null)
+        {
+            bool over = Hover(x,y,w,h);
+            if (over) Tip(hint);
+            int fg = Text, bg = Base, line = Rim;
+            switch(kind)
+            {
+                case Pick: bg=0x193B3F; line=0x40877D; fg=Sea; break;
+                case Go: bg=Gold; line=0xFFDE9C; fg=0x25221B; break;
+                case Risk: bg=0x34272D; line=0x654049; fg=Rose; break;
+                case Quiet: bg=0; line=0; fg=Muted; break;
+                case Marked: bg=0x39332B; line=0xBA9256; fg=Gold; break;
+                case Tab: bg=0; line=0; fg=Muted; break;
+                case SelectedTab: bg=0x2F2D29; line=0; fg=Gold; break;
+            }
+            if (!enabled) { fg=0x748893; bg=0x182630; line=0x233642; }
+            else if (over)
+            {
+                if (kind==Go) bg=0xFFDB97;
+                else if (kind==Risk) bg=0x513138;
+                else if (kind==Pick) bg=0x22514F;
+                else if (kind==Marked || kind==SelectedTab) bg=0x4A3D2C;
+                else { bg=0x294454; fg=Text; }
+            }
+            if (bg!=0) Tile(x,y,w,h,bg,line);
+            if (kind==SelectedTab) Tile(x+10,y+h-3,w-20,3,Gold);
+            int size = kind==Tab || kind==SelectedTab ? 16 : h<30 ? 13 : 14;
+            int pad = 0;
+            if (icon>=0)
+            {
+                int d = kind==Tab || kind==SelectedTab ? 19 : 16;
+                int dx = label.Length==0 ? (w-d)/2 : Math.Max(7,(w-WidthOf(label,size)-d-8)/2);
+                Glyph(x+dx,y+(h-d)/2,d,icon,fg);
+                pad = d+7;
+            }
+            if (label.Length>0) Txt(x+pad+3,y,w-pad-6,h,label,size,fg,1,kind==Go || kind==SelectedTab);
+            return Hit(x,y,w,h,enabled);
+        }
+
+        private static string Search(int x,int y,int w,string query,string placeholder)
+        {
+            Tile(x,y,w,36,Well,Rim);
+            Glyph(x+10,y+10,16,8,Muted);
+            query = Field(x+32,y+1,w-67,34,query,"query"+_tab);
+            if (query.Length==0 && !Focused("query"+_tab)) Txt(x+36,y,w-46,36,placeholder,13,Muted);
+            if (query.Length>0 && Btn(x+w-32,y+3,29,30,"",Quiet,true,9,"清空搜索")) query="";
+            return query;
+        }
+
+        private static string Number(int x,int y,int w,string value,string id)
+        {
+            Tile(x,y,w,34,Well,Focused(id) ? Sea : Rim);
+            return Field(x+3,y+1,w-6,32,value,id);
+        }
+
+        private static void Pager(int x,int y,int w,int count,int size,ref int page, bool jump=false)
+        {
+            int pages = Math.Max(1,(count+size-1)/size);
+            page = Math.Max(0,Math.Min(page,pages-1));
+            Txt(x,y,w-184,28,"共 "+count+" 项",13,Muted);
+            int right=x+w;
+            if(jump)
+            {
+                if(Btn(right-266,y,45,28,"-10",Quiet,page>0)) page=Math.Max(0,page-10);
+                if(Btn(right-45,y,45,28,"+10",Quiet,page<pages-1)) page=Math.Min(pages-1,page+10);
+                right-=51;
+            }
+            if(Btn(right-164,y,34,28,"",Plain,page>0,10,"上一页")) page--;
+            Txt(right-128,y,92,28,(page+1)+" / "+pages,13,Text,1);
+            if(Btn(right-34,y,34,28,"",Plain,page<pages-1,11,"下一页")) page++;
+        }
+
+        private static void Heading(int y,string title,string note="")
+        {
+            Tile(22,y+6,3,16,Gold);
+            Txt(35,y,196,28,title,16,Text,0,true);
+            Txt(230,y,492,28,note,13,Muted,2);
         }
 
         private static void DrawWindow(int id)
         {
-            GUILayout.Label("吾王2 · 小汐修改器 v0.8", _titleStyle);
-            GUILayout.Label("F10 面板 | F2 金币 | F3 回满 | F4 全属性 | F5 升级 | F6 当前物品 | F7 常用道具包 | F8 无敌 | F11 秒杀", _smallStyle);
-            List<object> party = Game.GetParty();
+            _hint="";
+            if(_shownKeys==null || _keyGuide) _shownKeys=KeyNames();
+            List<object> party=Game.GetParty();
             SyncSelection(party);
-            int selCount = 0;
-            for (int i = 0; i < _selected.Count; i++) if (_selected[i]) selCount++;
-            GUILayout.Label(Game.Summary() + "  ·  已选 " + selCount + "/" + party.Count + " 人", _labelStyle);
-            if (!_patched && Game.AddHealthCoreMethod != null)
+            _targets=_selected.FindAll(delegate(bool b){ return b; }).Count;
+            Tile(0,0,W,H,Ink,0x625641);
+            Tile(22,1,700,2,0xAF8A51);
+            Glyph(23,14,35,6,Gold);
+            Txt(70,10,200,39,"吾王 2  ·  小汐修改器",20,Text,0,true);
+            Txt(272,11,85,39,"v0.10.0",13,Gold);
+            Txt(350,11,218,39,party.Count==0 ? "等待进入冒险" : Game.Summary(),13,Muted,2);
+            if(Btn(584,14,95,33,"快捷键",_keyGuide ? Marked : Plain,true,13)) _keyGuide=!_keyGuide;
+            if(Btn(688,14,34,33,"",Quiet,true,9,"隐藏面板，再按 "+_shownKeys[0]+" 显示")) _showPanel=false;
+            Tile(22,61,700,44,Surface);
+            for(int i=0;i<TabNames.Length;i++)
             {
-                GUILayout.Label("伤害补丁尚未挂上：" + Game.LastError, _smallStyle);
+                if(Btn(23+i*117,62,113,42,TabNames[i],!_keyGuide && i==_tab ? SelectedTab : Tab,true,i))
+                {
+                    _keyGuide=false;
+                    if (_tab!=i) { _tab=i; _pendingRestore=""; _pendingDelete=""; }
+                }
             }
-            GUILayout.Space(2f);
-
-            if (party.Count > 0)
+            Txt(22,119,87,36,"目标  "+_targets+"/"+party.Count,14,Text);
+            if (party.Count==0) Txt(113,119,500,36,"进入冒险或准备界面后，可在这里选择角色。",14,Muted);
+            else
             {
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("操作目标（只影响勾选的角色）：", _smallStyle);
-                GUILayout.EndHorizontal();
-                GUILayout.BeginHorizontal();
-                for (int i = 0; i < party.Count; i++)
+                int pages=(party.Count+3)/4;
+                if(_partyPage>=pages) _partyPage=0;
+                int step=pages>1 ? 110 : 121;
+                for(int j=0;j<4 && _partyPage*4+j<party.Count;j++)
                 {
-                    string label = (i + 1) + "." + Game.CharacterShortName(party[i]);
-                    bool nv = GUILayout.Toggle(_selected[i], label, _toggleStyle, GUILayout.Width(168f));
-                    if (nv != _selected[i]) _selected[i] = nv;
+                    int i=_partyPage*4+j;
+                    string name = Role(party[i]);
+                    if(Btn(107+j*step,120,step-6,34,(i+1)+"  "+name,_selected[i] ? Pick : Plain,true,
+                        _selected[i] ? 7 : -1,Game.CharacterName(party[i]))) _selected[i]=!_selected[i];
                 }
-                GUILayout.EndHorizontal();
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("全选", _buttonStyle, GUILayout.Width(60f)))
+                if(pages>1 && Btn(548,120,34,34,"",Plain,true,11,"下一组角色")) _partyPage=(_partyPage+1)%pages;
+                if(Btn(596,120,60,34,"全选",Quiet)) for(int i=0;i<_selected.Count;i++) _selected[i]=true;
+                if(Btn(662,120,60,34,"清空",Quiet)) for(int i=0;i<_selected.Count;i++) _selected[i]=false;
+            }
+            _targets=_selected.FindAll(delegate(bool b){ return b; }).Count;
+            Tile(22,169,700,1,Rim);
+            if(_keyGuide) DrawKeys();
+            else switch(_tab)
+            {
+                case 0: DrawCharacterTab(party); break;
+                case 1: DrawItemTab(party); break;
+                case 2: DrawAbilities(party); break;
+                case 3: DrawStatTab(); break;
+                case 4: DrawSaveTab(); break;
+                default: DrawProfileTab(); break;
+            }
+            Tile(2,681,740,53,0x13232B);
+            Tile(22,681,700,1,Rim);
+            bool error=_status.Contains("失败") || _status.Contains("超支") || _status.Contains("缺 ");
+            Glyph(22,699,18,12,error ? Rose : Sea);
+            string message=_hint.Length==0 ? _status : _hint;
+            if(!_patched && Game.AddHealthCoreMethod!=null && _tab==0) message="伤害补丁尚未挂上："+Game.LastError;
+            Txt(50,684,553,46,message,13,error && _hint.Length==0 ? Rose : Text,0,false,true);
+            Txt(612,691,110,34,_shownKeys[0]+"   显示 / 隐藏",13,Muted,2);
+            DragTitle();
+        }
+
+        private static void DrawKeys()
+        {
+            Heading(185,"快捷键","再点一次“快捷键”返回原页面");
+            string[] names={"面板显示 / 隐藏","增加金币","回满 / 复活","全属性提升","升 1 级","发放当前物品","常用道具包","无敌开关","秒杀开关"};
+            string[] keys=KeyNames();
+            for(int i=0;i<keys.Length;i++)
+            {
+                int x=22+i%3*236, y=230+i/3*91;
+                Tile(x,y,228,80,Surface,Rim);
+                Tile(x+12,y+22,66,36,Well,Rim);
+                Txt(x+13,y+22,64,36,keys[i],15,Gold,1,true);
+                Txt(x+90,y+10,130,60,names[i],14,Text);
+            }
+            Txt(22,524,700,34,"按住标题栏拖动面板。窗口缩小时，面板会自动缩放。",14,Muted);
+            Txt(22,563,700,34,"热键跟随插件配置。物品、属性及能力操作前，请核对上方的目标角色。",14,Muted);
+        }
+
+        private static void Meter(int x,int y,int width,int current,int max,int col)
+        {
+            Tile(x,y,width,5,Well);
+            if(max>0) Tile(x,y,Math.Max(0,Math.Min(width,(int)(width*(double)current/max))),5,col);
+        }
+        private static void DrawCharacterTab(List<object> party)
+        {
+            Heading(184,"队伍状态","角色数值实时更新");
+            bool prep=Game.IsPartyManagementActive();
+            if(party.Count==0)
+            {
+                Tile(22,220,700,180,Surface,Rim);
+                Glyph(354,251,36,0,Gold);
+                Txt(40,302,664,36,"进入冒险或组建队伍后，角色信息会显示在这里。",15,Muted,1);
+            }
+            for(int j=0;j<4 && j+4*_partyPage<party.Count;j++)
+            {
+                int i=j+4*_partyPage,x=22+(j%2)*355,y=219+(j/2)*97;
+                object e=party[i];
+                Tile(x,y,345,88,Surface,_selected[i]?0x35605F:Rim);
+                Txt(x+14,y+6,143,28,(i+1)+"   "+Role(e),16,Text,0,true);
+                if(Hover(x,y,345,88)) Tip(Game.CharacterName(e));
+                Txt(x+146,y+6,82,28,"Lv. "+Game.GetLevel(e)+" / "+Game.GetLevelCap(e),13,Gold,2);
+                int lp=prep ? Game.GetLoadoutPoints(e) : -99999;
+                Txt(x+230,y+6,100,28,lp==-99999 ? "行动力  "+Game.GetActionPoints(e) : "装备点  "+lp,13,lp<0 && lp!=-99999 ? Rose : Muted,2);
+                int hp=Game.GetHealth(e), max=Game.GetMaxHealth(e), f=Game.GetFocus(e), mf=Game.GetMaxFocus(e);
+                Txt(x+14,y+37,154,24,"生命    "+hp+" / "+max,13,Sea);
+                Txt(x+181,y+37,150,24,"专注    "+f+" / "+mf,13,0xA7C6FF);
+                Meter(x+14,y+66,150,hp,max,Sea); Meter(x+181,y+66,150,f,mf,0x90B6FF);
+            }
+            bool ok=_targets>0;
+            Heading(416,"角色操作","升级会回满生命与专注，并清除属性撤销记录");
+            if(Btn(22,455,226,37,"金币 +"+_cfgGold.Value+"   "+_shownKeys[1],Go,ok)) AddGold();
+            if(Btn(259,455,225,37,"回满 / 复活   "+_shownKeys[2],Plain,ok)) HealParty();
+            if(Btn(495,455,227,37,"行动力 +"+_cfgMove.Value,Plain,ok)) AddMovement();
+            Txt(22,505,74,34,"目标等级",14,Muted);
+            _levelTarget=Number(102,505,78,_levelTarget,"level");
+            if(Btn(190,505,167,34,"升到目标等级",Plain,ok)) LevelUpToTarget();
+            if(Btn(367,505,167,34,"升 1 级   "+_shownKeys[4],Plain,ok)) LevelUpParty(false);
+            if(Btn(544,505,178,34,"升到等级上限",Plain,ok)) LevelUpParty(true);
+            Txt(22,551,80,34,"装备点",14,Muted);
+            _loadoutDeltaText=Number(102,551,78,_loadoutDeltaText,"loadout");
+            if(Btn(190,551,167,34,"增加装备点",Plain,ok)) AddLoadoutPoints(1);
+            if(Btn(367,551,167,34,"减少装备点",Plain,ok)) AddLoadoutPoints(-1);
+            if(Btn(544,551,178,34,"无限装备点   "+(_unlimitedLoadout?"开":"关"),_unlimitedLoadout?Pick:Plain,true,-1,
+                "仅准备界面生效。关闭后如有超支，请退回物品或补足装备点。")) ToggleUnlimitedLoadout();
+            Tile(22,603,700,1,Rim);
+            if(Btn(22,620,226,39,"无敌   "+_shownKeys[7]+"    "+(_godMode?"开":"关"),_godMode?Pick:Plain,true,-1,"保护游戏判定为友方的角色。")) ToggleGod();
+            if(Btn(259,620,225,39,"秒杀   "+_shownKeys[8]+"    "+(_oneHit?"开":"关"),_oneHit?Pick:Plain,true,-1,"敌方受到伤害时生效。")) ToggleOneHit();
+            if(Btn(495,620,227,39,"刷新游戏界面")) { Game.RefreshUI(); Notify("已请求刷新游戏界面。"); }
+        }
+
+        private static void DrawAbilities(List<object> party)
+        {
+            Game.AbilityBook book;
+            try { book=Game.Abilities(); }
+            catch(Exception ex) { Txt(22,203,700,70,"无法读取能力目录："+Unwrap(ex).Message,14,Rose,0,false,true); return; }
+            if(book==null) { Txt(22,230,700,60,"等待载入职业、技能与特质。",15,Muted,1); return; }
+            for(int i=0;i<3;i++)
+            {
+                int count=i==0 ? book.Skills.Count : i==1 ? book.Traits.Count : book.Classes.Count;
+                if(Btn(22+i*140,186,134,36,AbilityTabs[i]+"   "+count,_abilityTab==i?Marked:Plain))
                 {
-                    for (int i = 0; i < _selected.Count; i++) _selected[i] = true;
+                    _abilityTab=i; _abilityQuery=_abilityClass=_abilityKey=""; _abilityPage=0;
                 }
-                if (GUILayout.Button("全不选", _buttonStyle, GUILayout.Width(60f)))
-                {
-                    for (int i = 0; i < _selected.Count; i++) _selected[i] = false;
-                }
-                GUILayout.Label("按钮/热键只作用于勾选角色；拖动面板顶部可移动位置。", _smallStyle);
-                GUILayout.EndHorizontal();
+            }
+            bool roles=_abilityTab==2, trait=_abilityTab==1;
+            if(roles && !book.Talents.ContainsKey(_abilityClass)) _abilityClass="";
+            bool browsing=roles && _abilityClass=="";
+            if(roles && !browsing)
+            {
+                if(Btn(454,186,268,36,"返回职业列表",Plain,true,10)) { _abilityClass=_abilityKey=""; return; }
             }
             else
             {
-                GUILayout.Label("当前没有可操作角色：进入冒险后这里会列出队伍成员。", _smallStyle);
+                string q=Search(454,186,268,_abilityQuery,browsing?"搜索职业或天赋":"搜索名称或英文代码");
+                if(q!=_abilityQuery) { _abilityQuery=q; _abilityKey=""; _abilityPage=0; }
             }
-
-            GUILayout.BeginHorizontal();
-            for (int i = 0; i < TabNames.Length; i++)
+            List<string> pool=roles ? (browsing?book.Classes:book.Talents[_abilityClass]) : (trait?book.Traits:book.Skills);
+            string term=roles && !browsing ? "" : _abilityQuery.Trim();
+            List<string> matches=pool.FindAll(delegate(string key){return book.Matches(key,term);});
+            bool talentCards=roles && !browsing && matches.Count<=4;
+            int cols=browsing?5:3, size=browsing?25:24;
+            int page=roles && !browsing ? 0 : Math.Min(_abilityPage,Math.Max(0,(matches.Count-1)/size));
+            int start=page*size, end=Math.Min(start+size,matches.Count);
+            string section=roles ? (browsing?"选择职业":book.Title(_abilityClass)+"  /  职业天赋") : (trait?"特质列表":"技能列表");
+            Txt(22,237,414,28,section,15,Text,0,true);
+            if(matches.Count==0) { Txt(22,300,700,60,"没有匹配的条目，试试其他关键词。",15,Muted,1); return; }
+            int index=matches.IndexOf(_abilityKey);
+            if(!browsing && (index<start || index>=end)) _abilityKey=matches[start];
+            for(int i=start;i<end;i++)
             {
-                if (GUILayout.Button((_tab == i ? "● " : "") + TabNames[i], _buttonStyle, GUILayout.Height(28f)))
+                string key=matches[i];
+                if(talentCards)
                 {
-                    if (_tab != i)
-                    {
-                        _tab = i;
-                        _scroll = Vector2.zero;
-                        _pendingRestore = "";
-                        _pendingDelete = "";
-                    }
+                    int top=277+i*86;
+                    bool current=key==_abilityKey;
+                    if(Btn(22,top,414,78,"",current?Pick:Plain,true,-1,key)) _abilityKey=key;
+                    Glyph(36,top+13,17,2,current?Sea:Gold);
+                    Txt(62,top+6,330,30,book.Title(key),15,current?Sea:Text,0,true);
+                    Txt(39,top+34,377,39,book.Effects[key],13,Muted,0,false,true);
+                    continue;
+                }
+                int x=22+(i-start)%cols*(browsing?142:140), y=277+(i-start)/cols*(browsing?61:43);
+                if(Btn(x,y,browsing?132:134,browsing?51:36,book.Title(key),key==_abilityKey?Pick:Plain,true,-1,key))
+                {
+                    if(browsing) { _abilityClass=key; _abilityKey=""; }
+                    else _abilityKey=key;
                 }
             }
-            GUILayout.EndHorizontal();
-
-            _scroll = GUILayout.BeginScrollView(_scroll, GUILayout.Width(694f), GUILayout.Height(430f));
-            switch (_tab)
+            if(browsing)
             {
-                case 0: DrawCharacterTab(party); break;
-                case 1: DrawItemTab(); break;
-                case 2: DrawStatTab(); break;
-                case 3: DrawSaveTab(); break;
-                default: DrawProfileTab(); break;
+                Txt(22,584,700,33,"选择职业查看自带技能。此操作不会改变角色职业。",14,Muted);
+                Pager(22,633,700,matches.Count,size,ref _abilityPage);
+                return;
             }
-            GUILayout.EndScrollView();
-
-            GUILayout.Space(2f);
-            GUILayout.Label("状态：" + _status, _labelStyle, GUILayout.MinHeight(36f));
-            GUI.DragWindow(new Rect(0f, 0f, _panelRect.width, 26f));
+            if(!roles) Pager(22,633,414,matches.Count,size,ref _abilityPage);
+            else Txt(22,631,414,34,"选中的技能可以添加给其他职业。",13,Muted);
+            string k=_abilityKey;
+            Tile(454,240,268,423,Surface,Rim);
+            Glyph(470,258,28,trait?0:2,Gold);
+            Txt(508,250,201,40,book.Title(k),19,Gold,0,true);
+            Txt(471,292,234,22,k,12,Muted);
+            Tile(471,326,234,1,Rim);
+            Txt(471,334,234,83,book.Effects[k],14,Text,0,false,true);
+            Tile(471,425,234,1,Rim);
+            int row=0;
+            for(int j=0;j<4 && 4*_partyPage+j<party.Count;j++)
+            {
+                int i=4*_partyPage+j;
+                if(!_selected[i]) continue;
+                string status=Game.AbilityStatus(party[i],k,trait);
+                Txt(471,433+row*23,144,23,(i+1)+"  "+Role(party[i]),13,Text);
+                Txt(614,433+row*23,90,23,status,13,status=="未拥有"||status=="未知" ? Muted : status=="已停用"?Rose:Sea,2);
+                row++;
+            }
+            if(row==0) Txt(471,433,234,65,_targets==0?"请先选择操作目标。":"目标位于另一组角色中。",14,Muted,0,false,true);
+            bool ready=trait||Game.SkillHooksReady, can=ready&&_targets>0, grant=Game.CanGrant(book,k);
+            string note=!ready?"技能接口未就绪，仅可浏览。":!grant?"未启用扩展或开发条目，不能添加。":
+                trait?"已有特质不会重复添加。移除只影响同名配置的一份特质。":"移除会停用同名技能，包括职业与装备提供的效果。";
+            Txt(471,528,234,45,note,12,!ready || !grant ? Rose:Muted,0,false,true);
+            int by=trait?607:576;
+            if(Btn(470,by,114,37,trait?"添加特质":"添加技能",Go,can&&grant)) ApplyAbility(k,1);
+            if(Btn(594,by,112,37,trait?"移除特质":"移除技能",Risk,can)) ApplyAbility(k,-1);
+            if(!trait && Btn(470,620,236,31,"恢复原状",Plain,can,-1,"撤销本技能的修改，让游戏重新判断是否拥有。")) ApplyAbility(k,0);
         }
 
-        private static void DrawCharacterTab(List<object> party)
+        private static void DrawItemTab(List<object> party)
         {
-            GUILayout.Label("角色状态（实时）：", _labelStyle);
-            if (party.Count == 0)
+            string[] catalog=Game.AllItemNames(), common=Game.ItemNames();
+            Game.PrepareItemLabels(catalog);
+            if(Btn(22,186,148,36,"常用表   "+common.Length,_itemAllScope?Plain:Marked)) _itemAllScope=false;
+            if(Btn(178,186,168,36,"全部物品   "+catalog.Length,_itemAllScope?Marked:Plain)) _itemAllScope=true;
+            _itemSearch=Search(360,186,362,_itemSearch,"搜索中文名或配置代码");
+            for(int i=0;i<ItemCategoryNames.Length;i++)
+                if(Btn(22+i*78,234,75,30,ItemCategoryNames[i],i==_itemCategory?Pick:Quiet) && _itemCategory!=i)
+                { _itemCategory=i; _itemSub=0; }
+            ItemSubGroup[] subs=GetSubGroups(_itemCategory);
+            if(!Game.HasItemTypeLookup) subs=null;
+            if(subs==null || _itemSub>=subs.Length) _itemSub=0;
+            int y0=278;
+            if(subs!=null)
             {
-                GUILayout.Label("未进入冒险或未找到角色。", _smallStyle);
-            }
-            for (int i = 0; i < party.Count; i++)
-            {
-                GUILayout.Box(Game.CharacterLine(party[i]), _labelStyle, GUILayout.Width(688f));
-            }
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("加金币 +" + _cfgGold.Value + " (F2)", _buttonStyle)) AddGold();
-            if (GUILayout.Button("回满/复活 (F3)", _buttonStyle)) HealParty();
-            if (GUILayout.Button("行动力 +" + _cfgMove.Value, _buttonStyle)) AddMovement();
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("目标等级:", _labelStyle, GUILayout.Width(70f));
-            _levelTarget = GUILayout.TextField(_levelTarget, _textFieldStyle, GUILayout.Width(46f));
-            if (GUILayout.Button("升到目标等级", _buttonStyle)) LevelUpToTarget();
-            if (GUILayout.Button("升 1 级 (F5)", _buttonStyle)) LevelUpParty(false);
-            if (GUILayout.Button("升到等级上限", _buttonStyle)) LevelUpParty(true);
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("装备点:", _labelStyle, GUILayout.Width(60f));
-            _loadoutDeltaText = GUILayout.TextField(_loadoutDeltaText, _textFieldStyle, GUILayout.Width(46f));
-            if (GUILayout.Button("装备点 +", _buttonStyle)) AddLoadoutPoints(1);
-            if (GUILayout.Button("装备点 -", _buttonStyle)) AddLoadoutPoints(-1);
-            if (GUILayout.Button(_unlimitedLoadout ? "无限装备点：开" : "无限装备点：关", _buttonStyle)) ToggleUnlimitedLoadout();
-            GUILayout.EndHorizontal();
-            GUILayout.Label("“装备点”写入角色 LOP 属性（仓库/配给准备界面的可用点数，负数不低于 0）；“无限装备点”开启时准备界面可用点数按至少 999 计算。", _smallStyle);
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button(_godMode ? "无敌：开 (F8)" : "无敌：关 (F8)", _buttonStyle)) ToggleGod();
-            if (GUILayout.Button(_oneHit ? "秒杀：开 (F11)" : "秒杀：关 (F11)", _buttonStyle)) ToggleOneHit();
-            if (GUILayout.Button("刷新游戏界面", _buttonStyle)) { Game.RefreshUI(); Notify("已请求刷新游戏界面。"); }
-            GUILayout.EndHorizontal();
-            GUILayout.Label("无敌保护操作目标中 GroupIndex=0 的友方角色；秒杀让 GroupIndex=1 的敌人受到的伤害变为 -99999。", _smallStyle);
-            GUILayout.Label("升级走的是游戏原生的“发放当前等级所需经验”流程（逐级发放，不会溢出等级）；升级后会自动回满生命/专注并清空之前的属性撤销记录（升级前的属性加成仍按游戏原生规则生效）。", _smallStyle);
-        }
-
-        private static void DrawItemTab()
-        {
-            string[] all = _itemAllScope ? Game.AllItemNames() : Game.ItemNames();
-            string[] common = Game.ItemNames();
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button((_itemAllScope ? "" : "● ") + "常用表(" + common.Length + ")", _buttonStyle, GUILayout.Width(130f))) { _itemAllScope = false; _itemPage = 0; }
-            if (GUILayout.Button((_itemAllScope ? "● " : "") + "全部物品(" + Game.AllItemNames().Length + ")", _buttonStyle, GUILayout.Width(150f))) { _itemAllScope = true; _itemPage = 0; }
-            GUILayout.Label("全部物品 = 游戏物品配置与常用表合并（已隐藏纯属性占位项）。", _smallStyle);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("分类:", _labelStyle, GUILayout.Width(42f));
-            int newCat = GUILayout.Toolbar(_itemCategory, ItemCategoryNames, _buttonStyle, GUILayout.Height(24f));
-            if (newCat != _itemCategory)
-            {
-                _itemCategory = newCat;
-                _itemCategoryLast = newCat;
-                _itemSub = 0;
-                _itemSubLast = 0;
-                _itemPage = 0;
-            }
-            GUILayout.EndHorizontal();
-            ItemSubGroup[] subGroups = GetSubGroups(_itemCategory);
-            if (subGroups != null && Game.HasItemTypeLookup) DrawItemSubcategories(subGroups);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("搜索:", _labelStyle, GUILayout.Width(42f));
-            _itemSearch = GUILayout.TextField(_itemSearch ?? "", _textFieldStyle, GUILayout.Width(220f));
-            if (GUILayout.Button("清空搜索", _buttonStyle, GUILayout.Width(80f))) _itemSearch = "";
-            GUILayout.Label("（中文名或英文代码均可）", _smallStyle);
-            GUILayout.EndHorizontal();
-            string subText = subGroups != null ? (" / " + SubGroupLabel(subGroups, _itemSub)) : "";
-            GUILayout.Label("当前: " + Game.ItemLabel(_itemName ?? ""), _labelStyle);
-            GUILayout.Label("来源: " + (_itemAllScope ? "全部物品" : "常用表（eItemNames）") + "    分类: " + ItemCategoryNames[_itemCategory] + subText, _smallStyle);
-
-            string search = (_itemSearch ?? "").Trim();
-            if (search != _itemSearchLast || _itemAllScope != _itemScopeLast || _itemCategory != _itemCategoryLast || _itemSub != _itemSubLast)
-            {
-                _itemSearchLast = search;
-                _itemScopeLast = _itemAllScope;
-                _itemCategoryLast = _itemCategory;
-                _itemSubLast = _itemSub;
-                _itemPage = 0;
-            }
-            if (subGroups != null && (_itemSub < 0 || _itemSub >= subGroups.Length)) _itemSub = 0;
-            bool useSub = subGroups != null && _itemSub > 0 && Game.HasItemTypeLookup;
-            List<string> filtered = new List<string>();
-            for (int i = 0; i < all.Length; i++)
-            {
-                if (_itemCategory > 0 && Game.ItemCategory(all[i]) != _itemCategory) continue;
-                if (useSub && !SubGroupMatches(subGroups, _itemSub, Game.GetItemType(all[i]))) continue;
-                if (search.Length > 0)
+                int per=subs.Length>7?(subs.Length+1)/2:subs.Length;
+                int step=706/per;
+                for(int i=0;i<subs.Length;i++)
                 {
-                    bool hit = all[i].IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!hit) hit = Game.ItemDisplayName(all[i]).IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!hit) continue;
+                    int x=22+i%per*step, y=274+i/per*34;
+                    int index=i;
+                    if(SubButton(x,y,step-6,28,subs[i].Label,_itemSub==index,index)) _itemSub=index;
                 }
-                filtered.Add(all[i]);
+                y0=274+((subs.Length+per-1)/per)*34+4;
             }
-            const int pageSize = 30;
-            int pages = Math.Max(1, (filtered.Count + pageSize - 1) / pageSize);
-            if (_itemPage < 0) _itemPage = 0;
-            if (_itemPage >= pages) _itemPage = pages - 1;
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("上一页", _buttonStyle, GUILayout.Width(70f)) && _itemPage > 0) _itemPage--;
-            GUILayout.Label("第 " + (_itemPage + 1) + " / " + pages + " 页（匹配 " + filtered.Count + " 项）", _labelStyle, GUILayout.Width(190f));
-            if (GUILayout.Button("下一页", _buttonStyle, GUILayout.Width(70f)) && _itemPage < pages - 1) _itemPage++;
-            GUILayout.Label("每页 " + pageSize + " 项；装备按配置材质区间发放。", _smallStyle);
-            GUILayout.EndHorizontal();
-            if (filtered.Count == 0) GUILayout.Label("没有匹配的物品。", _smallStyle);
-            int pageStart = _itemPage * pageSize;
-            int pageEnd = Math.Min(filtered.Count, pageStart + pageSize);
-            for (int row = pageStart; row < pageEnd; row += 3)
+            string search=(_itemSearch??"").Trim();
+            if(search!=_itemSearchLast || _itemAllScope!=_itemScopeLast || _itemCategory!=_itemCategoryLast || _itemSub!=_itemSubLast)
             {
-                GUILayout.BeginHorizontal();
-                for (int col = 0; col < 3; col++)
-                {
-                    int idx = row + col;
-                    if (idx >= pageEnd) continue;
-                    string n = filtered[idx];
-                    string label = (n == _itemName ? "▶ " : "") + Game.ItemDisplayName(n);
-                    if (GUILayout.Button(label, _buttonStyle, GUILayout.Width(224f))) _itemName = n;
-                }
-                GUILayout.EndHorizontal();
+                _itemSearchLast=search; _itemScopeLast=_itemAllScope; _itemCategoryLast=_itemCategory; _itemSubLast=_itemSub; _itemPage=0;
             }
-
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("数量:", _labelStyle, GUILayout.Width(42f));
-            _itemQty = GUILayout.TextField(_itemQty, _textFieldStyle, GUILayout.Width(60f));
-            if (GUILayout.Button("给选中角色发放 (F6)", _buttonStyle)) GiveItem();
-            if (GUILayout.Button("从选中角色移除", _buttonStyle)) RemoveItem();
-            GUILayout.EndHorizontal();
-
-            List<object> party = Game.GetParty();
-            SyncSelection(party);
-            string counts = "";
-            for (int i = 0; i < party.Count; i++)
+            List<string> filtered=new List<string>();
+            foreach(string key in _itemAllScope?catalog:common)
             {
-                if (!_selected[i]) continue;
-                if (counts.Length > 0) counts += "   ";
-                counts += Game.CharacterShortName(party[i]) + "=" + Game.CountItem(party[i], _itemName ?? "");
+                if(_itemCategory>0 && Game.ItemCategory(key)!=_itemCategory) continue;
+                if(_itemSub>0 && !SubGroupMatches(subs,_itemSub,Game.GetItemType(key))) continue;
+                if(search.Length>0 && key.IndexOf(search,StringComparison.OrdinalIgnoreCase)<0 &&
+                    Game.ItemDisplayName(key).IndexOf(search,StringComparison.OrdinalIgnoreCase)<0) continue;
+                filtered.Add(key);
             }
-            if (counts.Length == 0) GUILayout.Label("选中角色后，这里会显示当前物品在他们背包里的数量。", _smallStyle);
-            else GUILayout.Label("选中角色背包数量：" + counts, _smallStyle);
-
-            GUILayout.Space(4f);
-            GUILayout.Label("一键套组（给选中角色，每样 x3）：", _labelStyle);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("常用道具包 (F7)", _buttonStyle)) GivePack(Game.PackItems, "常用道具包");
-            if (GUILayout.Button("全部草药", _buttonStyle)) GivePack(Game.HerbPack, "草药包");
-            if (GUILayout.Button("卷轴", _buttonStyle)) GivePack(Game.ScrollPack, "卷轴包");
-            if (GUILayout.Button("工具", _buttonStyle)) GivePack(Game.ToolPack, "工具包");
-            GUILayout.EndHorizontal();
-            GUILayout.Label("常用 " + Game.PackItems.Length + " 种；草药 " + Game.HerbPack.Length + " 种；卷轴 " + Game.ScrollPack.Length + " 种；工具 " + Game.ToolPack.Length + " 种。全部物品里的装备按配置材质区间与当前 GameRandom 发放，其余走基础物品；移除物品会调用游戏的 TakeByName。", _smallStyle);
-        }
-
-        private static void DrawItemSubcategories(ItemSubGroup[] groups)
-        {
-            if (groups == null || groups.Length == 0) return;
-            if (_itemSub < 0 || _itemSub >= groups.Length) _itemSub = 0;
-            int n = groups.Length;
-            int perRow = n;
-            if (n > 7) perRow = n <= 16 ? (n + 1) / 2 : 7;
-            float btnW = (float)Math.Floor((628f - (perRow - 1) * 2f) / perRow);
-            if (btnW > 108f) btnW = 108f;
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("细类:", _labelStyle, GUILayout.Width(42f));
-            GUILayout.BeginVertical();
-            for (int i = 0; i < n; i++)
+            int size=3*((520-y0)/34);
+            _itemPage=Math.Min(_itemPage,Math.Max(0,(filtered.Count-1)/size));
+            if(filtered.Count==0) Txt(22,y0+20,700,60,"没有匹配的物品，请清空搜索或切换分类。",14,Muted,1);
+            for(int i=0;i<size && i+_itemPage*size<filtered.Count;i++)
             {
-                if (i % perRow == 0) GUILayout.BeginHorizontal();
-                bool active = (_itemSub == i);
-                Rect r = GUILayoutUtility.GetRect(btnW, 32f);
-                if (GUI.Button(r, GUIContent.none, active ? _subOnStyle : _subButtonStyle))
-                {
-                    if (_itemSub != i)
-                    {
-                        _itemSub = i;
-                        _itemPage = 0;
-                    }
-                }
-                Texture2D icon = GetSubGroupIcon(_itemCategory, i);
-                float tx = r.x + 4f;
-                if (icon != null)
-                {
-                    GUI.DrawTexture(new Rect(r.x + 5f, r.y + 4f, 24f, 24f), icon, ScaleMode.ScaleToFit, true);
-                    tx = r.x + 32f;
-                }
-                GUI.Label(new Rect(tx, r.y, r.x + r.width - tx - 2f, r.height), groups[i].Label, _subLabelStyle);
-                if ((i + 1) % perRow == 0 || i == n - 1) GUILayout.EndHorizontal();
+                string key=filtered[i+_itemPage*size];
+                if(Btn(22+i%3*236,y0+i/3*34,228,29,Game.ItemButtonName(key),key==_itemName?Pick:Plain,true,
+                    key==_itemName?7:-1,Game.ItemLabel(key))) _itemName=key;
             }
-            GUILayout.EndVertical();
-            GUILayout.EndHorizontal();
+            Pager(22,521,700,filtered.Count,size,ref _itemPage,true);
+            Tile(22,558,700,61,Surface,Rim);
+            Txt(34,560,286,28,Game.ItemButtonName(_itemName),15,Gold,0,true);
+            Txt(34,587,293,24,_itemName,12,Muted);
+            if(Hover(22,558,305,61))
+            {
+                List<string> amounts=new List<string>();
+                for(int i=0;i<party.Count;i++) if(_selected[i]) amounts.Add((i+1)+" "+Role(party[i])+" × "+Game.CountItem(party[i],_itemName));
+                Tip(amounts.Count>0?"背包数量    "+string.Join("     ",amounts.ToArray()):"选择角色查看背包数量。");
+            }
+            Txt(329,572,40,34,"数量",13,Muted);
+            _itemQty=Number(369,572,60,_itemQty,"qty");
+            bool can=_targets>0;
+            if(Btn(440,572,145,34,"发放物品   "+_shownKeys[5],Go,can)) GiveItem();
+            if(Btn(595,572,115,34,"移除物品",Risk,can)) RemoveItem();
+            Txt(22,629,106,34,"套组  × 3",14,Muted);
+            if(Btn(128,629,171,34,"常用道具包   "+_shownKeys[6],Plain,can)) GivePack(Game.PackItems,"常用道具包");
+            if(Btn(307,629,133,34,"全部草药",Plain,can)) GivePack(Game.HerbPack,"草药包");
+            if(Btn(448,629,133,34,"卷轴",Plain,can)) GivePack(Game.ScrollPack,"卷轴包");
+            if(Btn(589,629,133,34,"工具",Plain,can)) GivePack(Game.ToolPack,"工具包");
         }
 
         private static void DrawStatTab()
         {
-            GUILayout.Label("勾选要修改的属性；正数加成前会自动记录快照，可一键撤销。", _labelStyle);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("增量:", _labelStyle, GUILayout.Width(42f));
-            _statDeltaText = GUILayout.TextField(_statDeltaText ?? "", _textFieldStyle, GUILayout.Width(60f));
-            if (GUILayout.Button("全属性 +" + _cfgStat.Value + " (F4)", _buttonStyle)) BuffStats();
-            GUILayout.Label("（F4 固定使用配置 StatDelta=" + _cfgStat.Value + "）", _smallStyle);
-            GUILayout.EndHorizontal();
-            GUILayout.Space(2f);
-
-            for (int row = 0; row < StatKeyArr.Length; row += 3)
+            bool can=_targets>0;
+            Heading(183,"属性选择","金色按钮会操作全部属性，其他增减仅作用于勾选项");
+            for(int i=0;i<StatKeyArr.Length;i++)
             {
-                GUILayout.BeginHorizontal();
-                for (int col = 0; col < 3; col++)
-                {
-                    int idx = row + col;
-                    if (idx >= StatKeyArr.Length) continue;
-                    string k = StatKeyArr[idx];
-                    bool oldv = _statPick.ContainsKey(k) ? _statPick[k] : true;
-                    bool nv = GUILayout.Toggle(oldv, StatLabelArr[idx], _toggleStyle, GUILayout.Width(224f));
-                    if (nv != oldv) _statPick[k] = nv;
-                }
-                GUILayout.EndHorizontal();
+                string k=StatKeyArr[i];
+                bool on=!_statPick.ContainsKey(k) || _statPick[k];
+                if(Btn(22+i%4*177,226+i/4*46,169,38,StatLabelArr[i],on?Pick:Plain,true,on?7:-1)) _statPick[k]=!on;
             }
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("所选属性 +增量", _buttonStyle)) BuffPicked(false);
-            if (GUILayout.Button("所选属性 -增量", _buttonStyle)) BuffPicked(true);
-            if (GUILayout.Button("生命/专注上限 +增量 并回满", _buttonStyle)) GrowMaxVitals();
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("撤销上次属性加成", _buttonStyle)) UndoStats();
-            if (GUILayout.Button("刷新游戏界面", _buttonStyle)) { Game.RefreshUI(); Notify("已请求刷新游戏界面。"); }
-            GUILayout.EndHorizontal();
-            GUILayout.Label("负增量直接扣属性，不记录快照；“上限 +增量并回满”会提高 HP（生命上限）并把 FOC（专注上限，游戏封顶 9）补满，再回满当前生命/专注。撤销会恢复上次正数加成前的 BaseStatModifiers 快照。", _smallStyle);
+            if(Btn(553,410,169,38,"全选 / 取消全选",Quiet))
+            {
+                bool all=Array.TrueForAll(StatKeyArr,delegate(string k){return _statPick[k];});
+                foreach(string k in StatKeyArr) _statPick[k]=!all;
+            }
+            Tile(22,466,700,1,Rim);
+            Txt(22,483,64,34,"增量",14,Muted);
+            _statDeltaText=Number(78,483,85,_statDeltaText,"delta");
+            if(Btn(178,483,163,34,"增加所选",Plain,can)) BuffPicked(false);
+            if(Btn(350,483,163,34,"减少所选",Risk,can)) BuffPicked(true);
+            if(Btn(522,483,200,34,"全属性 +"+_cfgStat.Value+"   "+_shownKeys[3],Go,can)) BuffStats();
+            if(Btn(22,530,282,36,"提高生命与专注上限并回满",Plain,can)) GrowMaxVitals();
+            if(Btn(314,530,214,36,"撤销上次属性加成")) UndoStats();
+            if(Btn(538,530,184,36,"刷新游戏界面")) {Game.RefreshUI(); Notify("已请求刷新游戏界面。");}
+            Tile(22,587,700,76,Surface,Rim);
+            Txt(37,595,666,59,"只记录最近一次正向加成。扣减没有撤销记录，升级会清除旧记录。\n撤销只恢复基础属性修正，当前生命和专注会限制在上限内。专注上限为 9。",13,Muted,0,false,true);
         }
-
         private static void DrawSaveTab()
         {
-            GUILayout.Label("存档目录: " + SaveDir, _smallStyle);
-            GUILayout.Label("备份目录: " + BackupRootDir, _smallStyle);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("立即备份存档", _buttonStyle)) ManualBackup();
-            GUILayout.Label(_autoBackupDone ? "本次会话已完成首次修改前自动备份。" : "首次修改角色数据前会自动备份一次。", _smallStyle);
-            GUILayout.EndHorizontal();
-            if (_lastBackup.Length > 0) GUILayout.Label("最近备份: " + _lastBackup, _smallStyle);
-            GUILayout.Space(4f);
-            GUILayout.Label("已有备份（恢复会覆盖 User.ftk2 与 GameRuns；恢复前会自动再做一次 pre_restore 备份）：", _labelStyle);
-            string[] backups = GetBackups();
-            if (backups.Length == 0) GUILayout.Label("还没有备份。", _smallStyle);
-            for (int i = 0; i < backups.Length; i++)
+            Heading(183,"存档备份","恢复前将自动保留一份当前存档");
+            Tile(22,224,700,76,Surface,Rim);
+            Txt(36,231,503,30,_autoBackupDone?"本次会话已完成备份检查":"首次修改前将自动备份",15,Text,0,true);
+            Txt(36,263,505,25,_lastBackup.Length>0?"最近备份  "+_lastBackup:"备份包含 User.ftk2 和 GameRuns",13,Muted);
+            if(Btn(554,242,152,39,"立即备份",Go)) ManualBackup();
+            string[] backups=GetBackups();
+            int old=_backupPage;
+            Pager(22,315,700,backups.Length,5,ref _backupPage);
+            if(_backupPage!=old) _pendingRestore=_pendingDelete="";
+            for(int i=0;i<5 && i+5*_backupPage<backups.Length;i++)
             {
-                string dir = backups[i];
-                string name = Path.GetFileName(dir);
-                bool pending = _pendingRestore == dir;
-                bool pendingDel = _pendingDelete == dir;
-                GUILayout.BeginHorizontal();
-                GUILayout.Label(name, _labelStyle, GUILayout.Width(310f));
-                if (GUILayout.Button(pending ? "确认恢复（覆盖）" : "恢复此备份", _buttonStyle, GUILayout.Width(170f)))
+                string dir=backups[i+5*_backupPage];
+                int y=357+i*44;
+                bool restore=_pendingRestore==dir, del=_pendingDelete==dir;
+                Txt(22,y,379,34,Path.GetFileName(dir),14,Text);
+                if(restore || del)
                 {
-                    StageOrConfirmRestore(dir);
+                    if(Btn(410,y,191,34,restore?"确认覆盖当前存档":"确认永久删除",Risk))
+                    { if(restore) StageOrConfirmRestore(dir); else StageOrConfirmDelete(dir); }
+                    if(Btn(612,y,110,34,"取消")) { _pendingRestore=_pendingDelete=""; Notify("已取消操作。"); }
                 }
-                if (!pending)
+                else
                 {
-                    if (GUILayout.Button(pendingDel ? "确认删除" : "删除", _buttonStyle, GUILayout.Width(80f)))
-                    {
-                        StageOrConfirmDelete(dir);
-                    }
-                    if (pendingDel && GUILayout.Button("取消", _buttonStyle, GUILayout.Width(60f)))
-                    {
-                        _pendingDelete = "";
-                        Notify("已取消删除。");
-                    }
+                    if(Btn(410,y,191,34,"恢复此备份")) StageOrConfirmRestore(dir);
+                    if(Btn(612,y,110,34,"删除",Risk)) StageOrConfirmDelete(dir);
                 }
-                else if (GUILayout.Button("取消", _buttonStyle, GUILayout.Width(60f)))
-                {
-                    _pendingRestore = "";
-                    Notify("已取消恢复。");
-                }
-                GUILayout.EndHorizontal();
             }
-            GUILayout.Label("删除备份会连同该目录里的 User.ftk2 与 GameRuns 一起永久移除；删除前会先要求确认。", _smallStyle);
-            GUILayout.Label("恢复后请回到主菜单重新读取该存档，或重启游戏；当前已加载的进度仍留在内存里。备份保存在插件目录 BepInEx/plugins/FTK2Cheat/backups。", _smallStyle);
+            if(backups.Length==0) Txt(22,370,700,65,"还没有备份。",14,Muted,1);
+            Txt(22,578,700,28,"恢复会覆盖本地存档，完成后需重新读档。删除备份不可撤销。",13,Gold);
+            Txt(22,609,700,25,"存档  "+SaveDir,12,Muted);
+            Txt(22,636,700,25,"备份  "+BackupRootDir,12,Muted);
         }
-
         private static void DrawProfileTab()
         {
-            GUILayout.Label("档案与收集（学识档案，保存在 User.ftk2）", _titleStyle);
-            if (Time.realtimeSinceStartup >= _profileNextAt)
+            Heading(183,"档案与收集","修改当前玩家档案，影响所有冒险");
+            if(Time.realtimeSinceStartup>=_profileNextAt)
             {
-                _profileText = Game.ProfileSummary();
-                _profileNextAt = Time.realtimeSinceStartup + 1.5f;
+                _profileText=Game.ProfileSummary();
+                _profileNextAt=Time.realtimeSinceStartup+1.5f;
             }
-            GUILayout.Label(_profileText, _labelStyle);
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("解锁全部皮肤", _buttonStyle)) UnlockAllSkins();
-            if (GUILayout.Button("解锁全部学识商店", _buttonStyle)) UnlockAllLore();
-            if (GUILayout.Button("刷新档案", _buttonStyle)) { _profileNextAt = 0f; Notify("已刷新档案显示。"); }
-            GUILayout.EndHorizontal();
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("总学识 +", _labelStyle, GUILayout.Width(72f));
-            _loreAmountText = GUILayout.TextField(_loreAmountText ?? "", _textFieldStyle, GUILayout.Width(90f));
-            if (GUILayout.Button("加学识", _buttonStyle, GUILayout.Width(120f))) AddLore();
-            GUILayout.Label("直接加到游戏的总学识（TOTAL_LORE）。", _smallStyle);
-            GUILayout.EndHorizontal();
-            GUILayout.Space(4f);
-            GUILayout.Label("只处理当前档案已启用扩展（含本体）的条目；未安装/未拥有 DLC 的条目由游戏自身锁定，重启后会还原，不纳入统计。解锁皮肤只处理密钥以 SKIN_ 开头的条目；解锁学识商店会逐条按 MaxState 补齐状态并同步已花费学识/购买次数计数。", _smallStyle);
-            GUILayout.Label("修改前会先把 User.ftk2 与 GameRuns 自动备份一次；修改后调用游戏自己的 SaveUserAsync 保存档案。回到主菜单或重进学识商店查看结果；若未刷新，请重新读档或重启游戏。", _smallStyle);
-            GUILayout.Label("解锁会直接改写档案拥有状态，可能影响成就与收集体验；需要还原时可在“存档”页恢复修改前备份。", _smallStyle);
+            Tile(22,226,700,165,Surface,Rim);
+            Glyph(60,269,74,5,Gold);
+            Tile(168,247,1,122,Rim);
+            Txt(194,239,503,136,_profileText,16,Text,0,false,true);
+            Txt(22,415,96,36,"学识增量",14,Muted);
+            _loreAmountText=Number(116,416,166,_loreAmountText,"lore");
+            if(Btn(296,415,213,36,"增加总学识",Go)) AddLore();
+            if(Btn(520,415,202,36,"刷新档案")) { _profileNextAt=0; Notify("已刷新档案显示。"); }
+            Tile(22,477,700,1,Rim);
+            Heading(492,"解锁收集","仅处理当前档案已启用的扩展");
+            if(Btn(22,533,345,40,"解锁全部皮肤")) UnlockAllSkins();
+            if(Btn(377,533,345,40,"解锁全部学识商店")) UnlockAllLore();
+            Txt(22,592,700,66,"解锁会写入 User.ftk2，可能影响成就与收集进度。建议先在存档页手动备份。\n返回主菜单或重进学识商店查看结果；若未刷新，请重新读档。",14,Muted,0,false,true);
         }
+
     }
 
     public static class Game
@@ -1878,6 +2112,19 @@ namespace FTK2Cheat
             return "角色";
         }
 
+        public static string RoleTitle(object e)
+        {
+            try
+            {
+                SyncItemLanguage();
+                object cc=Component(e,_charCompType);
+                string key=cc==null || _charConfigNameField==null ? null : _charConfigNameField.GetValue(cc) as string;
+                if (!string.IsNullOrEmpty(key)) return TranslateItemKey(key) ?? CharacterShortName(e);
+            }
+            catch(Exception) { }
+            return CharacterShortName(e);
+        }
+
         public static string CharacterShortName(object e)
         {
             if (e == null) return "?";
@@ -1954,7 +2201,7 @@ namespace FTK2Cheat
             if (IsPartyManagementActive())
             {
                 int lp = GetLoadoutPoints(e);
-                if (lp > -99999) line += "  装备点 " + lp;
+                if (lp > -99999) line += "  装备点 " + lp + (lp < 0 ? "（超支）" : "");
             }
             return line;
         }
@@ -2271,6 +2518,8 @@ namespace FTK2Cheat
             {
                 Type langType = FindType("Lang");
                 if (langType == null) return false;
+                _currentLangField = langType.GetField("CURRENT_LANG", AllFlags);
+                _translationField = langType.GetField("__translations", AllFlags);
                 _langTranslate = FindExactMethod(langType, "__t", new Type[]
                 {
                     typeof(string), typeof(object), typeof(object), typeof(object), typeof(object), typeof(object), typeof(object), typeof(bool)
@@ -2288,32 +2537,165 @@ namespace FTK2Cheat
             return s;
         }
 
-        /// <summary>物品显示名：优先游戏当前语言的本地化名称，取不到时回退到配置名。</summary>
+        // 游戏会在切换语言时替换翻译表。只在物品页入口及单独生成日志时检查，
+        // 避免每次搜索逐条反射，也避免语言表初始化前把配置名永久缓存下来。
+        private static FieldInfo _currentLangField, _translationField;
+        private static string _itemLanguage;
+        private static IDictionary<string, string> _translations;
+        private static string[] _indexedItems;
+        private static readonly Dictionary<string, string> _variantLabels = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        private static void SyncItemLanguage()
+        {
+            if (!Init() || !EnsureLang()) return;
+            string lang = null;
+            IDictionary<string, string> table = null;
+            try
+            {
+                if (_currentLangField != null) lang = _currentLangField.GetValue(null) as string;
+                if (_translationField != null) table = _translationField.GetValue(null) as IDictionary<string, string>;
+            }
+            catch (Exception) { }
+            if (lang == _itemLanguage && object.ReferenceEquals(table, _translations)) return;
+            _book = null;
+            _itemLanguage = lang;
+            _translations = table;
+            _displayNameCache.Clear();
+            _variantLabels.Clear();
+            _indexedItems = null;
+        }
+
+        private static string TranslateItemKey(string key)
+        {
+            string value;
+            if (_translations != null)
+            {
+                if (!_translations.TryGetValue(key, out value)) return null;
+            }
+            else
+            {
+                if (_langTranslate == null) return null;
+                try { value = _langTranslate.Invoke(null, new object[] { key, null, null, null, null, null, null, false }) as string; }
+                catch (Exception) { return null; }
+            }
+            value = CleanDisplayName(value);
+            return string.IsNullOrEmpty(value) || value == key ? null : value;
+        }
+
+        // 仅供简中列表检索的描述名，不改变配置或向动态物品虚构实例参数。
+        private static readonly Dictionary<string, string> _zhFamilies = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "LORESTORE_LOCK", "学识商店锁定占位" }, { "LANTERN_GRAVEDIGGER", "灵魂灯笼" },
+            { "AXE_BISONTAUR_KINGSMAZE", "牛头怪之斧（国王迷宫）" },
+            { "AXE_POSSESSED_HEAVY", "附魔重斧" }, { "AXE_POSSESSED_LIGHT", "附魔轻斧" },
+            { "BLADE_DESERT_MEDIUM", "沙漠之刃" }, { "BLADE_LEPRECHAUN_REWARD", "小妖精之刃" },
+            { "BLADE_OMUS_MEDIUM", "奥姆斯之刃" }, { "BLUNT_KINGBONER_HEAVY", "镶宝石的棍棒" },
+            { "BLUNT_SKELLYMINER_HEAVY", "骷髅矿工重锤" }, { "BLUNT_SKRAEVIN_FIRE", "斯克雷文火焰锤" },
+            { "BLUNT_SKRAEVIN_HAMMER", "斯克雷文之锤" }, { "BLUNT_SKRAEVIN_HEAVY", "斯克雷文重锤" },
+            { "BLUNT_SKRAEVIN_ICE", "斯克雷文寒冰锤" }, { "BLUNT_SKRAEVIN_SHOCK", "斯克雷文雷电锤" },
+            { "BOOK_HERMIT_SCHOLAR", "隐士学者之书" }, { "BOOMERANG_DESERT_HEAVY", "沙漠重型回旋镖" },
+            { "BOOMERANG_MERC_HEAVY", "佣兵重型回旋镖" }, { "BOW_POSSESSED_MEDIUM", "附魔弓" },
+            { "GUN_MERC_MEDIUM", "佣兵火枪" }, { "LUTE_MERC_HEAVY", "佣兵重型鲁特琴" },
+            { "LUTE_ROYALDROLL_MEDIUM", "宫廷小丑鲁特琴" }, { "ORB_ISOSPORE_LIGHT", "同形孢子法球" },
+            { "ORB_MERC_LIGHT", "佣兵法球" }, { "ORB_MINDBENDER_LIGHT", "心灵扭曲者法球" },
+            { "ORB_MINDBENDER_MAZE", "心灵扭曲者迷宫法球" }, { "ORB_MINDSLAYER_LIGHT", "心灵杀手法球" },
+            { "ORB_MINDSLAYER_STARVED", "饥饿心灵杀手法球" }, { "ORB_STAR_MATTER_PORTAL", "星物质传送法球" },
+            { "POLEARM_MERC_MEDIUM", "佣兵长柄武器" }, { "POLEARM_PUNCHING_BAG_LIGHT", "训练长杆" },
+            { "RAPIER_DEMON_KING", "魔王刺剑" }, { "RAPIER_MERC_LIGHT", "佣兵轻刺剑" },
+            { "STAFF_EVILQUEEN", "邪恶女王法杖" }, { "STAFF_HAG_CURSE", "女巫诅咒法杖" },
+            { "STAFF_IMP_MAZE", "迷宫小鬼法杖" }, { "STAFF_SKRAEVIN_LIGHT", "斯克雷文轻法杖" },
+            { "STAFF_BOSS_MERLING_DRUNK", "海人首领法杖" }, { "STAFF_BOSS_MUMMY_PHARAOH", "木乃伊法老法杖" },
+            { "STAFF_HAG_SEA_ENEMY", "海女巫法杖" }, { "THROW_DESERT_BOMB", "沙漠炸弹" },
+            { "WAND_ISOSPORE_BASIC", "同形孢子魔杖" }, { "WAND_ISOSPORE_PET", "同形孢子伙伴魔杖" },
+            { "UNARMED", "徒手" }, { "UNARMED_PUGILIST", "斗士拳击" },
+            { "UNARMED_BOSS_JELLYKING_B", "果冻之王" }, { "UNARMED_BOSS_SOLDIER_CRYPT", "墓穴士兵" },
+            { "UNARMED_COMPANION_HAWK_LIGHTNING", "闪电鹰伙伴" }, { "UNARMED_HAWK_LIGHTNING", "闪电鹰" },
+            { "UNARMED_COMPANION_WOLF_HELLHOUND", "地狱犬伙伴" }, { "UNARMED_WOLF_CHAOSHOUND", "混沌猎犬" },
+            { "UNARMED_ELEMENTAL_ICE", "冰元素" }, { "UNARMED_ELEMENTAL_LIGHTNING", "雷元素" },
+            { "UNARMED_GHOST_CURSE", "诅咒幽灵" }, { "UNARMED_JELLY_SHOCK", "雷电果冻" },
+            { "UNARMED_MINDSLAYER_ELITE", "精英心灵杀手" }, { "UNARMED_MINION_BEE_MELEE", "近战蜂" }
+        };
+
+        private static string FamilyOf(string key)
+        {
+            int pos = key.LastIndexOf('_');
+            int number;
+            return pos > 0 && int.TryParse(key.Substring(pos + 1), out number) ? key.Substring(0, pos) : key;
+        }
+
+        private static string ChineseItemName(string name)
+        {
+            if (name == "LANTERN_GRAVEDIGGER") return "灵魂灯笼（无编号）";
+            if (name == "DEED_MERCENARY_01") return "佣兵契约";
+            if (name == "MISC_WHEELPIECE_01") return "死亡之轮楔子";
+            int state = name.IndexOf("_STATE_", StringComparison.Ordinal);
+            string key = state < 0 ? name : name.Substring(0, state);
+            string family = FamilyOf(key);
+            string desc;
+            _zhFamilies.TryGetValue(family, out desc);
+            if (!key.StartsWith("UNARMED_", StringComparison.Ordinal)) return desc ?? name;
+            // 徒手攻击常只有对应生物的本地化名称，先查相同编号，再查基础形态。
+            if (desc == null && family.Length > 8) desc = TranslateItemKey(key.Substring(8)) ?? TranslateItemKey(family.Substring(8) + "_00");
+            if (string.IsNullOrEmpty(desc) || desc == "N/A" || desc == "不适用") return "徒手攻击";
+            return desc + (state < 0 ? "·徒手" : (name.EndsWith("_FLYING", StringComparison.Ordinal) ? "·飞行" : "·变体"));
+        }
+
         public static string ItemDisplayName(string name)
         {
             if (string.IsNullOrEmpty(name)) return "";
-            string cached;
-            if (_displayNameCache.TryGetValue(name, out cached)) return cached;
-            string display = null;
-            if (!Init()) return name;
-            if (EnsureLang())
-            {
-                try
-                {
-                    object r = _langTranslate.Invoke(null, new object[] { name, null, null, null, null, null, null, false });
-                    display = CleanDisplayName(r as string);
-                }
-                catch (Exception) { return name; }
-            }
-            if (string.IsNullOrEmpty(display)) display = name;
-            _displayNameCache[name] = display;
+            string display;
+            if (_displayNameCache.TryGetValue(name, out display)) return display;
+            display = TranslateItemKey(name);
+            if (string.Equals(_itemLanguage, "zh-cn", StringComparison.OrdinalIgnoreCase)
+                && (display == null || display == "N/A" || display == "不适用" || display == "？？？？？"))
+                display = ChineseItemName(name);
+            if (display == null) display = name;
+            if (_translations == null || _translations.Count > 0) _displayNameCache[name] = display;
             return display;
         }
+
+        // 对完整目录分组，切换范围、搜索和翻页时保留同一标识。末尾数字是配置编号，不是材质阶级。
+        public static void PrepareItemLabels(string[] items)
+        {
+            SyncItemLanguage();
+            if (_langTranslate == null || items == null || items == _indexedItems || (_translations != null && _translations.Count == 0)) return;
+            _variantLabels.Clear();
+            var groups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (string key in items)
+            {
+                string display = ItemDisplayName(key);
+                List<string> group;
+                if (!groups.TryGetValue(display, out group)) groups[display] = group = new List<string>();
+                group.Add(key);
+            }
+            foreach (var pair in groups)
+            {
+                List<string> group = pair.Value;
+                if (group.Count < 2) continue;
+                string family = FamilyOf(group[0]);
+                bool same = group.TrueForAll(delegate(string k) { return FamilyOf(k) == family && k.Length > family.Length; });
+                for (int i = 0; i < group.Count; i++)
+                {
+                    string key = group[i];
+                    string tag = same ? key.Substring(family.Length) : "#" + (i + 1);
+                    _variantLabels[key] = pair.Key + " " + tag;
+                }
+            }
+            _indexedItems = items;
+        }
+
+        public static string ItemButtonName(string name)
+        {
+            string label;
+            return _variantLabels.TryGetValue(name, out label) ? label : ItemDisplayName(name);
+        }
+
 
         /// <summary>中文名 [CONFIG_NAME]；无翻译时只返回配置名。</summary>
         public static string ItemLabel(string name)
         {
             if (string.IsNullOrEmpty(name)) return "";
+            SyncItemLanguage();
             string d = ItemDisplayName(name);
             if (d == name) return name;
             return d + " [" + name + "]";
@@ -2335,25 +2717,6 @@ namespace FTK2Cheat
             catch (Exception) { minTier = 0; maxTier = 0; }
             if (minTier < 0) minTier = 0;
             if (maxTier < minTier) maxTier = minTier;
-        }
-
-        private static int AllItemsCount(object e)
-        {
-            try
-            {
-                object cc = Component(e, _charCompType);
-                if (cc == null || _thingsField == null || _thingStackProp == null) return 0;
-                IEnumerable list = _thingsField.GetValue(cc) as IEnumerable;
-                if (list == null) return 0;
-                int total = 0;
-                foreach (object t in list)
-                {
-                    if (t == null) continue;
-                    total += Convert.ToInt32(_thingStackProp.GetValue(t, null));
-                }
-                return total;
-            }
-            catch (Exception) { return 0; }
         }
 
         private static object GetGiveGameRandom()
@@ -2390,9 +2753,264 @@ namespace FTK2Cheat
                 }
             }
             names.Sort(StringComparer.OrdinalIgnoreCase);
-            if (thingsDict != null) _allItemNamesCache = names.ToArray();
+            if (thingsDict != null && names.Count > ItemNames().Length) return _allItemNamesCache = names.ToArray();
             return names.ToArray();
         }
+
+        // 仅处理 SkillConfigs 中的角色被动技能，不把战斗动作或状态当作背包物品。
+        public sealed class AbilityBook
+        {
+            public readonly List<string> Skills = new List<string>();
+            public readonly List<string> Traits = new List<string>();
+            public readonly List<string> Classes = new List<string>();
+            public readonly Dictionary<string, List<string>> Talents = new Dictionary<string, List<string>>();
+            public readonly Dictionary<string, string> Expansion = new Dictionary<string, string>();
+            public readonly Dictionary<string, string> Effects = new Dictionary<string, string>();
+            public readonly Dictionary<string, string> Titles = new Dictionary<string, string>();
+            public string Title(string key)
+            {
+                string title;
+                return key != null && Titles.TryGetValue(key, out title) ? title : (key ?? "");
+            }
+            public bool Matches(string key, string text)
+            {
+                if (text.Length == 0 || key.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    Title(key).IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                List<string> list;
+                return Talents.TryGetValue(key, out list) && list.Exists(delegate(string k) { return Matches(k, text); });
+            }
+        }
+
+        private static AbilityBook _book;
+        private static object _bookSource;
+        private static string AbilityText(string key)
+        {
+            string value = TranslateItemKey(key);
+            if (value == null) return "";
+            value = System.Text.RegularExpressions.Regex.Replace(value, @"\[\[[^\]]*\]\]|<[^>]+>", "");
+            value = System.Text.RegularExpressions.Regex.Replace(value, @"@@([A-Za-z0-9_]+)@@",
+                delegate(System.Text.RegularExpressions.Match m) { return TranslateItemKey(m.Groups[1].Value) ?? ""; });
+            return System.Text.RegularExpressions.Regex.Replace(value, @"\s+", " ").Trim();
+        }
+
+        public static AbilityBook Abilities()
+        {
+            SyncItemLanguage();
+            object configs = GetConfigsObject();
+            if (configs == null || (_translations != null && _translations.Count == 0)) return null;
+            if (_book != null && object.ReferenceEquals(configs, _bookSource)) return _book;
+            object skills = FindField(configs.GetType(), "SkillConfigs").GetValue(configs);
+            object classes = FindField(configs.GetType(), "Characters").GetValue(configs);
+            object things = GetThingsConfigDict();
+            if (skills == null || classes == null || things == null) return null;
+            AbilityBook book = new AbilityBook();
+            foreach (string k in DictKeys(skills))
+            {
+                if (!k.StartsWith("SKILL_", StringComparison.Ordinal) || !Enum.IsDefined(typeof(eSkills), k)) continue;
+                book.Skills.Add(k);
+                book.Titles[k] = TranslateItemKey(k) ?? k;
+                string text = AbilityText("UI_ENCYCLOPEDIA_" + k);
+                if (text.Length == 0) text = AbilityText(k + "_DESCRIPTION");
+                book.Effects[k] = text.Length > 0 ? text : "游戏百科未提供简介，实际效果以触发条件为准。";
+            }
+            foreach (string k in DictKeys(things))
+            {
+                if (!k.StartsWith("TRAIT_", StringComparison.Ordinal)) continue;
+                ThingConfig cfg = DictGetValue(things, k) as ThingConfig;
+                if (cfg == null) continue;
+                book.Traits.Add(k);
+                book.Titles[k] = TranslateItemKey(k) ?? k;
+                book.Expansion[k] = cfg.Expansion.ToString();
+                string text = AbilityText(k + "_DESCRIPTION");
+                List<string> bonuses = new List<string>();
+                if (cfg.Equippable != null)
+                {
+                    object stats = FindField(cfg.Equippable.GetType(), "Stats").GetValue(cfg.Equippable);
+                    foreach (string stat in DictKeys(stats))
+                    {
+                        int amount = Convert.ToInt32(DictGetValue(stats, stat));
+                        bonuses.Add((TranslateItemKey("CHAR_STAT_" + stat) ?? stat) + (amount > 0 ? "+" : "") + amount);
+                    }
+                    if (cfg.Equippable.Passives != null)
+                        foreach (string p in cfg.Equippable.Passives) bonuses.Add(TranslateItemKey(p) ?? p);
+                }
+                book.Effects[k] = (bonuses.Count == 0 ? "" : string.Join("、", bonuses.ToArray()) + "。") + text;
+            }
+            foreach (string k in DictKeys(classes))
+            {
+                CharacterConfig cfg = DictGetValue(classes, k) as CharacterConfig;
+                if (cfg == null || cfg.Tags == null || !cfg.Tags.Contains("PLAYER")) continue;
+                List<string> talents = new List<string>();
+                if (cfg.Passives != null)
+                    foreach (string p in cfg.Passives) if (book.Skills.Contains(p) && !talents.Contains(p)) talents.Add(p);
+                book.Classes.Add(k);
+                book.Talents[k] = talents;
+                book.Titles[k] = TranslateItemKey(k) ?? k;
+                book.Expansion[k] = cfg.Expansion.ToString();
+            }
+            if (book.Skills.Count == 0 || book.Classes.Count == 0 || book.Traits.Count == 0) return null;
+            book.Skills.Sort(StringComparer.Ordinal);
+            book.Traits.Sort(StringComparer.Ordinal);
+            book.Classes.Sort(StringComparer.Ordinal);
+            // 仅由同一扩展的职业赋予的技能沿用该扩展标记。
+            foreach (string skill in book.Skills)
+            {
+                string source = null;
+                foreach (string role in book.Classes)
+                {
+                    if (!book.Talents[role].Contains(skill)) continue;
+                    string exp = book.Expansion[role];
+                    if (source != null && source != exp) { source = "BASE"; break; }
+                    source = exp;
+                }
+                if (source != null) book.Expansion[skill] = source;
+            }
+            _bookSource = configs;
+            _book = book;
+            return book;
+        }
+
+        public static bool CanGrant(AbilityBook book, string key)
+        {
+            string expansion;
+            if (!book.Expansion.TryGetValue(key, out expansion) || expansion == "BASE") return true;
+            if (expansion == "DEV") return false;
+            HashSet<string> enabled = EnabledExpansionNames();
+            return enabled != null && enabled.Contains(expansion);
+        }
+
+        // 每个角色单独记录强制启用或停用。恢复时只删本插件对该技能的标记。
+        private const string SkillPrefix = "com.xiaoxi.ftk2cheat.skill.";
+        public static bool SkillHooksReady { get; private set; }
+        public static void PatchSkills(Harmony harmony)
+        {
+            Type entity = typeof(global::Entity);
+            MethodInfo passive = FindExactMethod(typeof(CoreHelper), "HasPassive", new Type[] { entity, typeof(string), typeof(bool) });
+            MethodInfo list = FindExactMethod(typeof(CharacterHelper), "GetPassiveSkills", new Type[] { entity });
+            MethodInfo value = FindExactMethod(typeof(CharacterHelper), "GetSkillValue", new Type[] { entity, typeof(eSkills), typeof(bool) });
+            if (passive == null || list == null || value == null) throw new MissingMethodException("未找到技能接口");
+            harmony.Patch(passive, postfix: new HarmonyMethod(typeof(Game).GetMethod("PassivePostfix", AllFlags)));
+            harmony.Patch(list, postfix: new HarmonyMethod(typeof(Game).GetMethod("SkillsPostfix", AllFlags)));
+            harmony.Patch(value, postfix: new HarmonyMethod(typeof(Game).GetMethod("SkillValuePostfix", AllFlags)));
+            SkillHooksReady = true;
+        }
+
+        private static int OverrideMode(CharacterComponent cc, string key)
+        {
+            string mode;
+            if (cc == null || cc.CustomData == null || cc.CustomData.Count == 0 ||
+                !cc.CustomData.TryGetValue(SkillPrefix + key, out mode)) return 0;
+            return mode == "+" ? 1 : mode == "-" ? -1 : 0;
+        }
+
+        private static void PassivePostfix(global::Entity __0, string __1, ref bool __result)
+        {
+            CharacterComponent cc;
+            if (!SkillHooksReady || __0 == null || __1 == null || !__1.StartsWith("SKILL_", StringComparison.Ordinal)
+                || !__0.TryGet<CharacterComponent>(out cc)) return;
+            int mode = OverrideMode(cc, __1);
+            if (mode != 0) __result = mode > 0;
+        }
+
+        private static void SkillValuePostfix(global::Entity __0, eSkills __1, ref int __result)
+        {
+            CharacterComponent cc;
+            if (!SkillHooksReady || __0 == null || !__0.TryGet<CharacterComponent>(out cc)
+                || cc == null || cc.CustomData == null || cc.CustomData.Count == 0) return;
+            int mode = OverrideMode(cc, __1.ToString());
+            if (mode < 0) __result = 0;
+            else if (mode > 0 && __result < 1) __result = 1;
+        }
+
+        private static void SkillsPostfix(global::Entity __0, List<string> __result)
+        {
+            CharacterComponent cc;
+            if (!SkillHooksReady || __0 == null || __result == null || !__0.TryGet<CharacterComponent>(out cc)
+                || cc == null || cc.CustomData == null) return;
+            foreach (KeyValuePair<string, string> kv in cc.CustomData)
+            {
+                if (!kv.Key.StartsWith(SkillPrefix + "SKILL_", StringComparison.Ordinal)) continue;
+                string key = kv.Key.Substring(SkillPrefix.Length);
+                if (!Enum.IsDefined(typeof(eSkills), key)) continue;
+                if (kv.Value == "+" && !__result.Contains(key)) __result.Add(key);
+                if (kv.Value == "-") __result.RemoveAll(delegate(string s) { return s == key; });
+            }
+        }
+
+        private static Thing FindTrait(CharacterComponent cc, string key)
+        {
+            if (cc == null || cc.Things == null) return null;
+            return cc.Things.Find(delegate(Thing t) { return t != null && t.ConfigName == key; });
+        }
+
+        public static string AbilityStatus(object target, string key, bool trait)
+        {
+            try
+            {
+                global::Entity entity = (global::Entity)target;
+                CharacterComponent cc = entity.Get<CharacterComponent>();
+                if (trait) return FindTrait(cc, key) != null ? "已拥有" : "未拥有";
+                int mode = OverrideMode(cc, key);
+                if (mode != 0 && SkillHooksReady) return mode > 0 ? "已添加" : "已停用";
+                return CharacterHelper.HasSkill(entity, (eSkills)Enum.Parse(typeof(eSkills), key), false) ? "原有" : "未拥有";
+            }
+            catch (Exception) { return "未知"; }
+        }
+
+        public static int ChangeAbility(List<object> targets, string key, int mode, Func<bool> backup, out string message)
+        {
+            message = "";
+            AbilityBook book = Abilities();
+            if (book == null || targets == null || targets.Count == 0 || mode < -1 || mode > 1)
+            { message = "未找到能力目录或选中角色。"; return 0; }
+            bool trait = book.Traits.Contains(key);
+            if (!trait && !book.Skills.Contains(key)) { message = "无效技能。"; return 0; }
+            if (trait && mode == 0) { message = "特质请使用添加或移除。"; return 0; }
+            if (!trait && !SkillHooksReady) { message = "技能接口未就绪，请检查 BepInEx 日志。"; return 0; }
+            if (mode > 0 && !CanGrant(book, key)) { message = "该条目属于未启用的扩展或开发内容。"; return 0; }
+            int changed = 0, errors = 0;
+            string first = "";
+            bool ready = false;
+            foreach (object obj in targets)
+            {
+                try
+                {
+                    global::Entity e = (global::Entity)obj;
+                    CharacterComponent cc = e.Get<CharacterComponent>();
+                    if (cc == null) throw new InvalidOperationException("缺少角色组件");
+                    Thing found = trait ? FindTrait(cc, key) : null;
+                    if (trait ? ((found != null) == (mode > 0)) : (OverrideMode(cc, key) == mode)) continue;
+                    if (!ready)
+                    {
+                        if (!backup()) { message = "已取消修改。"; return -1; }
+                        ready = true;
+                    }
+                    if (trait)
+                    {
+                        if (mode > 0) CharacterHelper.GiveTrait(e, key);
+                        else CharacterHelper.RemoveTrait(e, found);
+                        if (mode > 0 ? FindTrait(cc, key) == null : cc.Things.Contains(found))
+                            throw new InvalidOperationException("游戏没有应用特质变更");
+                    }
+                    else
+                    {
+                        if (mode == 0) cc.CustomData.Remove(SkillPrefix + key);
+                        else
+                        {
+                            if (cc.CustomData == null) cc.CustomData = new Dictionary<string, string>();
+                            cc.CustomData[SkillPrefix + key] = mode > 0 ? "+" : "-";
+                        }
+                    }
+                    changed++;
+                }
+                catch (Exception ex) { errors++; if (first.Length == 0) first = Msg(ex); }
+            }
+            string action = mode == 0 ? "恢复原状" : mode > 0 ? "添加" : trait ? "移除" : "停用";
+            message = book.Title(key) + " · " + action + "，已修改 " + changed + " 人，未变化 " + (targets.Count - changed - errors) + " 人。";
+            if (errors > 0) message += "失败 " + errors + " 人：" + first;
+            return changed;
+        }
+
 
         private static HashSet<string> EnabledExpansionNames()
         {
@@ -2997,24 +3615,30 @@ namespace FTK2Cheat
             return 0;
         }
 
-        public static int AddLoadoutPoints(List<object> targets, int delta, out string msg)
+        public static int AddLoadoutPoints(List<object> targets, int delta, Func<bool> beforeWrite, out string msg)
         {
             msg = "";
             if (targets == null || targets.Count == 0) { msg = "没有可修改装备点的角色。"; return 0; }
             int changed = 0;
             int errors = 0;
-            int totalActual = 0;
+            long totalActual = 0;
+            bool backedUp = false;
             string firstErr = "";
+            if (delta == 0) { msg = "装备点增量不能为 0。"; return 0; }
             foreach (object e in targets)
             {
                 try
                 {
                     int cur = GetCharStatInt(e, "LOP");
-                    int next = cur + delta;
-                    if (next < 0) next = 0;
+                    int next = (int)Math.Max(0L, Math.Min(int.MaxValue, (long)cur + delta));
                     int apply = next - cur;
                     if (apply != 0)
                     {
+                        if (!backedUp)
+                        {
+                            if (!beforeWrite()) { msg = "备份失败，未修改装备点。"; return -1; }
+                            backedUp = true;
+                        }
                         if (_appendStat != null) _appendStat.Invoke(null, new object[] { e, "LOP", apply });
                         else _setStat.Invoke(null, new object[] { e, "LOP", next });
                         totalActual += apply;
@@ -3103,6 +3727,8 @@ namespace FTK2Cheat
             return changed;
         }
 
+        public static bool HasItemConfig(string name) { return GetThingConfig(name) != null; }
+
         public static int GiveItem(List<object> targets, string itemName, int qty)
         {
             int n = 0;
@@ -3113,14 +3739,14 @@ namespace FTK2Cheat
                 {
                     object cc = Component(e, _charCompType);
                     object things = _thingsField.GetValue(cc);
-                    int before = AllItemsCount(e);
+                    int before = CountItem(e, itemName);
                     // 普通物品按参考修改器的做法：随机数为 null、材质升降档填 0，直接创建基础物品。
                     // 武器/防具按配置材质区间并用当前 GameRandom 生成，否则后期处理拿不到随机源会失败。
                     object giveRandom = IsEquipmentName(itemName) ? GetGiveGameRandom() : null;
                     int minTier = 0, maxTier = 0;
                     if (giveRandom != null) GetTierRange(itemName, out minTier, out maxTier);
                     _giveByName.Invoke(null, new object[] { itemName, qty, things, null, minTier, maxTier, giveRandom });
-                    if (AllItemsCount(e) > before) n++;
+                    if (CountItem(e, itemName) > before) n++;
                 }
                 catch (Exception)
                 {
@@ -3175,6 +3801,12 @@ namespace FTK2Cheat
             return removed;
         }
 
+        private static readonly HashSet<string> _refreshWarnings = new HashSet<string>();
+        private static void LogRefreshError(string step, Exception ex)
+        {
+            if (_refreshWarnings.Add(step)) FTK2CheatPlugin.Warn("配给刷新失败 [" + step + "] " + Msg(ex));
+        }
+
         public static void RefreshUI()
         {
             if (!Init() || _refreshUI == null) return;
@@ -3187,13 +3819,12 @@ namespace FTK2Cheat
                     catch (Exception) { }
                     if (_partyMgmtType != null && _partyMgmtType.IsInstanceOfType(dir) && _pmRefreshAll != null)
                     {
-                        try { _pmRefreshAll.Invoke(dir, null); }
-                        catch (Exception) { }
+                        try { _pmRefreshAll.Invoke(dir, null); } catch (Exception ex) { LogRefreshError("_pmRefreshAll.Invoke", ex); }
                     }
                     if (_partyMgmtType != null && _partyMgmtType.IsInstanceOfType(dir))
                     {
-                        try { RefreshLoadoutView(dir); } catch (Exception) { }
-                        try { UpdateLoadoutPointsLabel(dir); } catch (Exception) { }
+                        try { RefreshLoadoutView(dir); } catch (Exception ex) { LogRefreshError("RefreshLoadoutView", ex); }
+                        try { UpdateLoadoutPointsLabel(dir); } catch (Exception ex) { LogRefreshError("UpdateLoadoutPointsLabel", ex); }
                     }
                 }
             }
@@ -3201,7 +3832,7 @@ namespace FTK2Cheat
         }
 
         // 配给（仓库）界面左侧“可用点数”的文本是 _showLoadOutParty 时一次性写入的，
-        // 改完 LOP / 无限装备点后不会自己重算；这里直接找到该 UILabel 更新文本，避免重走 _showLoadOutParty。
+        // 改完 LOP / 无限装备点后不会自己重算；这里在列表重建之后同步更新该 UILabel。
         private static void BindLoadoutLabelUi()
         {
             try
